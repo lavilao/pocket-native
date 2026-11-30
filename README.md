@@ -246,6 +246,11 @@ much for a handheld with 1 GB.
 | `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the Android build (`android/`) and what runs on the handheld (`device/`) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
+This fork tracks [Pocket Native](https://github.com/whovian64/pocket-native)'s
+`master` and keeps a 32-bit Android line of its own: which upstream it
+follows, how an upstream merge is shaped and where the 32-bit work lives
+are in [docs/FORK.md](docs/FORK.md).
+
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:
 
 ```bash
