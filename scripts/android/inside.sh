@@ -31,8 +31,14 @@ cp -r titles /work/assets/
 # the licenses, as the kit puts them beside the program
 python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native-android "$target" >/dev/null
 cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
-# the compiler a game is built with on the phone
-cp /work/llvm-*-android.zip /work/assets/
+# the compiler a game is built with on the phone: the arm64 one for an
+# arm64 app, its armv7 twin for a 32-bit one, with the hash it is checked
+# against, which is written beside it as it is built, not into the app
+if [ "$abi" = armeabi-v7a ]; then
+    cp /work/llvm-*-android-armv7.zip /work/llvm-*-android-armv7.zip.sha256 /work/assets/
+else
+    cp /work/llvm-*-android.zip /work/assets/
+fi
 label="Pocket Native"
 [ "$package" = io.github.pocketnative ] || label="Pocket Native (test)"
 bash scripts/android/make_apk.sh "$package" "$label" /work/libpocketnative.so /work/assets "$out" "$keystore" "$abi"

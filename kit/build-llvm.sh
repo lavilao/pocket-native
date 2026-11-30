@@ -1,14 +1,18 @@
 #!/bin/bash
-# kit/build-llvm.sh <out dir> [android] [wasi]: the C compiler for building
-# games where neither zig nor a container runs, on a phone and in a web
-# page. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, AArch64 their
-# only target, as one program, llvm, that is clang, ld.lld or llvm-objcopy
-# by the name it runs under. Android's runs through the system's loader,
-# which runs a program an app downloaded when the app itself can't; the
-# page's is llvm.wasm. Needs cmake, ninja and a C++ compiler. LLVM's source
-# and wasi-sdk are downloaded once into the out dir and checked, the NDK
-# comes from the Android build image. Leaves llvm-18.1.8-android.zip,
-# whose SHA-256 Builder.java checks, and llvm-18.1.8-wasi.zip in the out dir.
+# kit/build-llvm.sh <out dir> [android] [android32] [wasi]: the C compiler for
+# building games where neither zig nor a container runs, on a phone and in a
+# web page. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, as one
+# program, llvm, that is clang, ld.lld or llvm-objcopy by the name it runs
+# under. android is the arm64 one, its only target AArch64; android32 is the
+# armv7 one a 32-bit phone runs, whose only target is ARM, with the NDK's
+# compiler-rt beside it for the divisions armv7 has no instruction for.
+# Android's runs through the system's loader, which runs a program an app
+# downloaded when the app itself can't; the page's is llvm.wasm. Needs cmake,
+# ninja and a C++ compiler. LLVM's source and wasi-sdk are downloaded once
+# into the out dir and checked, the NDK comes from the Android build image.
+# Leaves llvm-18.1.8-android.zip, whose SHA-256 Builder.java checks,
+# llvm-18.1.8-android-armv7.zip with its own .sha256, which is built with the
+# app that carries it, and llvm-18.1.8-wasi.zip in the out dir.
 set -euo pipefail
 out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi]}")"
 shift
@@ -38,7 +42,7 @@ for change in "$repo/kit/llvm/"*.patch; do
 done
 
 common=(-G Ninja -S "$src/llvm" -DCMAKE_BUILD_TYPE=Release
-    -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-linux-gnu
+    -DLLVM_ENABLE_PROJECTS="clang;lld"
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF
     -DLLVM_INCLUDE_UTILS=OFF -DLLVM_BUILD_UTILS=OFF -DLLVM_INCLUDE_RUNTIMES=OFF -DLLVM_BUILD_RUNTIME=OFF
     -DCLANG_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_DOCS=OFF -DCLANG_BUILD_EXAMPLES=OFF -DCLANG_ENABLE_ARCMT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF
@@ -54,7 +58,7 @@ for tool in dsymutil llvm-ar llvm-cxxfilt llvm-debuginfod llvm-dwp llvm-gsymutil
 done
 
 # the generators the build runs here, and the compiler's own headers
-cmake -B "$out/build-host" "${common[@]}" -DLLVM_BUILD_TOOLS=OFF >/dev/null
+cmake -B "$out/build-host" "${common[@]}" -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-linux-gnu -DLLVM_BUILD_TOOLS=OFF >/dev/null
 ninja -C "$out/build-host" -j "$jobs" llvm-min-tblgen llvm-tblgen clang-tblgen clang-resource-headers
 
 # a build's program with the headers a game's C takes, those a compiler
@@ -63,6 +67,11 @@ pack() {
     local dir="$out/llvm-$1"
     rm -rf "$dir" && mkdir -p "$dir/bin" "$dir/include"
     cp "$2" "$dir/bin/$3"
+    # what the code links against, when the target has calls where this one's
+    # machine has instructions
+    if [ -n "${4:-}" ]; then
+        mkdir -p "$dir/lib" && cp "$4" "$dir/lib/"
+    fi
     for header in stdint.h stddef.h __stddef_*.h stdbool.h stdarg.h __stdarg_*.h float.h limits.h stdalign.h; do
         cp "$out/build-host/lib/clang/18/include/"$header "$dir/include/"
     done
@@ -71,29 +80,51 @@ pack() {
     rm -f "$out/llvm-$version-$1.zip"
     (cd "$dir" && zip -qr -9 "$out/llvm-$version-$1.zip" .)
     ls -l "$dir/bin/$3" "$out/llvm-$version-$1.zip"
-    sha256sum "$out/llvm-$version-$1.zip"
+    # beside the zip, for the app that is packaged with it and can't know the
+    # hash before the compiler exists
+    sha256sum "$out/llvm-$version-$1.zip" | tee "$out/llvm-$version-$1.zip.sha256"
 }
+
+# the NDK the Android compilers are built with, taken from the build image
+# when it isn't given
+ndk="${ANDROID_NDK:-$out/ndk}"
+if [ ! -d "$ndk" ]; then
+    engine=$(command -v podman || command -v docker)
+    image=pocket-native-android:$(sha256sum "$repo/scripts/android/Containerfile" | cut -c1-12)
+    "$engine" image exists "$image" 2>/dev/null || "$engine" build -t "$image" -f "$repo/scripts/android/Containerfile" "$repo/scripts/android"
+    box=$("$engine" create "$image")
+    "$engine" cp "$box:/opt/ndk" "$ndk.part" && "$engine" rm "$box" >/dev/null && mv "$ndk.part" "$ndk"
+fi
 
 for target in "$@"; do
     case $target in
     android)
-        ndk=${ANDROID_NDK:-$out/ndk}
-        if [ ! -d "$ndk" ]; then
-            engine=$(command -v podman || command -v docker)
-            image=pocket-native-android:$(sha256sum "$repo/scripts/android/Containerfile" | cut -c1-12)
-            "$engine" image exists "$image" 2>/dev/null || "$engine" build -t "$image" -f "$repo/scripts/android/Containerfile" "$repo/scripts/android"
-            box=$("$engine" create "$image")
-            "$engine" cp "$box:/opt/ndk" "$ndk.part" && "$engine" rm "$box" >/dev/null && mv "$ndk.part" "$ndk"
-        fi
         # Android 11, as the app, its C++ library inside the program; ThinLTO,
         # and tuned for the big cores a phone needs to build at all, still
         # running on any ARMv8, as an allowed Exynos 9810's M3 is
         cmake -B "$out/build-android" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=aarch64-linux-android \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-linux-gnu \
             -DLLVM_ENABLE_LTO=Thin -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS=-mtune=cortex-a76 -DCMAKE_CXX_FLAGS=-mtune=cortex-a76 >/dev/null
         ninja -C "$out/build-android" -j "$jobs" llvm-driver
         "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -o "$out/build-android/llvm.stripped" "$out/build-android/bin/llvm"
         pack android "$out/build-android/llvm.stripped" llvm
+        ;;
+    android32)
+        # the same compiler for a 32-bit phone, which runs only armv7 code:
+        # built for armv7, its one target ARM, no LTO, which linking a 32-bit
+        # LLVM is the first thing to run out of memory on, and tuned for the
+        # A53s such a phone has
+        cmake -B "$out/build-android-armv7" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=armv7a-linux-androideabi \
+            -DLLVM_TARGETS_TO_BUILD=ARM -DLLVM_DEFAULT_TARGET_TRIPLE=armv7a-linux-androideabi29 \
+            -DLLVM_ENABLE_LTO=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS=-mtune=cortex-a53 -DCMAKE_CXX_FLAGS=-mtune=cortex-a53 >/dev/null
+        ninja -C "$out/build-android-armv7" -j "$jobs" llvm-driver
+        "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -o "$out/build-android-armv7/llvm.stripped" "$out/build-android-armv7/bin/llvm"
+        # armv7 has no division instruction, so the code calls compiler-rt's,
+        # which the NDK has built for it; aarch64 needs none of it
+        builtins=$(ls "$ndk"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/libclang_rt.builtins-arm-android.a 2>/dev/null | head -1 || true)
+        pack android-armv7 "$out/build-android-armv7/llvm.stripped" llvm ${builtins:+"$builtins"}
         ;;
     wasi | wasi-fast)
         get wasi-sdk-22.0-linux.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-22/wasi-sdk-22.0-linux.tar.gz fa46b8f1b5170b0fecc0daf467c39f44a6d326b80ced383ec4586a50bc38d7b8

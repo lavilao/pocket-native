@@ -16,6 +16,7 @@ import android.os.StatFs;
 import android.system.ErrnoException;
 import android.system.Os;
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
@@ -52,6 +53,12 @@ public final class Builder extends Service {
     static final String LLVM = "18.1.8";
     /** the zip's SHA-256, it being a program the app runs, packed in the app. */
     private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
+    /**
+     * the armv7 compiler a 32-bit app carries, for the games its process can
+     * load. It is built together with that app rather than before it, so the
+     * hash it is checked against comes packed beside it, not from this file.
+     */
+    private static final String LLVM_ARM32 = "llvm-" + LLVM + "-android-armv7.zip";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;
@@ -275,8 +282,14 @@ public final class Builder extends Service {
             throw new IOException(error);
         }
         InputStream source;
+        String asset = "llvm-" + LLVM + "-android.zip";
+        String expected = LLVM_SHA256;
+        if (!android.os.Process.is64Bit()) {
+            asset = LLVM_ARM32;
+            expected = hashBeside(asset);
+        }
         try {
-            source = getAssets().open("llvm-" + LLVM + "-android.zip");
+            source = getAssets().open(asset);
         } catch (IOException error) {
             throw new IOException("this app was built without the C compiler, so it can't build games");
         }
@@ -312,7 +325,7 @@ public final class Builder extends Service {
         for (byte b : digest.digest()) {
             hex.append(String.format("%02x", b));
         }
-        if (!hex.toString().equals(LLVM_SHA256)) {
+        if (!hex.toString().equals(expected)) {
             Launcher.deleteAll(part);
             throw new IOException("the compiler packed in this app isn't the one it expects");
         }
@@ -323,6 +336,24 @@ public final class Builder extends Service {
             throw new IOException("could not put the compiler in place");
         }
         return dir;
+    }
+
+    /** the SHA-256 a compiler's build wrote beside its zip, packed in the app too. */
+    private String hashBeside(String asset) throws IOException {
+        ByteArrayOutputStream text = new ByteArrayOutputStream();
+        try (InputStream sidecar = getAssets().open(asset + ".sha256")) {
+            byte[] buffer = new byte[4096];
+            for (int read; (read = sidecar.read(buffer)) > 0; ) {
+                text.write(buffer, 0, read);
+            }
+        } catch (IOException error) {
+            throw new IOException("this app was built without the 32-bit C compiler's hash, so it can't build games");
+        }
+        String hash = text.toString("US-ASCII").trim().split("\\s+")[0];
+        if (!hash.matches("[0-9a-f]{64}")) {
+            throw new IOException("the hash packed beside the 32-bit C compiler isn't one");
+        }
+        return hash;
     }
 
     /** the build's log copied into Downloads as pocket-native-build.log, to send from there. */

@@ -44,13 +44,31 @@ extern "system" fn Java_io_github_pocketnative_Builder_build<'a>(mut env: JNIEnv
         };
         let [rom, out, kit, work, keys, tools] = [path(0)?, path(1)?, path(2)?, path(3)?, path(4)?, path(5)?];
         let tools = Path::new(&tools);
-        std::env::set_var("RECOMP_LOADER", "/system/bin/linker64");
+        // a 32-bit app's process loads only 32-bit code: its games are built
+        // for armv7 with the C backend, as the handheld's 32-bit builds are,
+        // and run through the 32-bit system loader
+        let armv7 = cfg!(target_pointer_width = "32");
+        std::env::set_var("RECOMP_LOADER", if armv7 { "/system/bin/linker" } else { "/system/bin/linker64" });
         std::env::set_var("CC", tools.join("bin/clang"));
         std::env::set_var("RECOMP_LD", tools.join("bin/ld.lld"));
-        std::env::set_var("RECOMP_TARGET", "aarch64-linux-gnu");
-        std::env::set_var("RECOMP_A64", "1");
+        // the API 29 armv7 triple, as the library itself is built: softfp
+        // float arguments, which is what the engine's armeabi-v7a code takes
+        std::env::set_var("RECOMP_TARGET", if armv7 { "armv7a-linux-androideabi29" } else { "aarch64-linux-gnu" });
+        if !armv7 {
+            std::env::set_var("RECOMP_A64", "1");
+        }
         std::env::set_var("RECOMP_CFLAGS", format!("-DRECOMP_FASTMEM -ffreestanding -nostdlibinc -isystem {}", tools.join("include").display()));
-        std::env::set_var("RECOMP_JOBS", jobs.max(1).to_string());
+        // what an armv7 build calls instead of writing out, a division above
+        // all, aarch64 having one as an instruction: the NDK's compiler-rt
+        if armv7 {
+            let builtins = tools.join("lib/libclang_rt.builtins-arm-android.a");
+            if builtins.is_file() {
+                std::env::set_var("RECOMP_LIBS", &builtins);
+            }
+        }
+        // one file at a time on a 32-bit phone: the compiler a big file takes
+        // is most of its memory, and Android stops what doesn't fit
+        std::env::set_var("RECOMP_JOBS", if armv7 { 1 } else { jobs.max(1) }.to_string());
         // Android has no /tmp, where clang puts an assembly file preprocessed
         let tmp = Path::new(&work).join("tmp");
         std::fs::create_dir_all(&tmp).map_err(|e| format!("{}, {e}", tmp.display()))?;

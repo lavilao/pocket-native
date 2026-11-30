@@ -19,6 +19,16 @@ jobs:
         with:
           path: test.keystore
           key: pocket-native-test-keystore-v1
+      - name: Reuse the phone's 32-bit C compiler
+        uses: actions/cache@v4
+        with:
+          path: toolchain/llvm-*-android-armv7.zip*
+          key: pocket-native-llvm-armv7-18.1.8-v1
+      - name: build the phone's 32-bit C compiler when it isn't cached
+        run: |
+          ls toolchain/llvm-*-android-armv7.zip >/dev/null 2>&1 && exit 0
+          export ANDROID_NDK="$ANDROID_NDK_LATEST_HOME"
+          JOBS="$(nproc)" bash kit/build-llvm.sh toolchain android32
       - run: rustup target add armv7-linux-androideabi
       - name: build pocket-native-android for armv7-linux-androideabi
         run: |
@@ -43,6 +53,8 @@ jobs:
           done
           python3 tools/third_party.py assets-out/THIRD_PARTY_LICENSES.txt pocket-native-android armv7-linux-androideabi >/dev/null
           cp LICENSE CREDITS.md assets/fonts/OFL.txt assets-out/
+          # the compiler the app builds games with, and the hash it checks it against
+          cp toolchain/llvm-*-android-armv7.zip toolchain/llvm-*-android-armv7.zip.sha256 assets-out/
           bash scripts/android/make_apk.sh io.github.pocketnative.test "Pocket Native (test)" \
               libpocketnative.so assets-out pocket-native-32bit.apk test.keystore armeabi-v7a
       - uses: actions/upload-artifact@v4

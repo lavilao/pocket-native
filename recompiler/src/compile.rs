@@ -409,9 +409,12 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 /// else through the compiler.
 fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     let objects = &linker_objects(objects, library);
+    // what the code calls rather than writing out, RECOMP_LIBS: on armv7 a
+    // division is a call to compiler-rt, aarch64 having one as an instruction
+    let libs: Vec<String> = std::env::var("RECOMP_LIBS").map(|libs| libs.split_whitespace().map(str::to_owned).collect()).unwrap_or_default();
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
         let mut command = program(ld);
-        command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
+        command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects).args(&libs);
         return command;
     }
     let compiler = compiler();
@@ -433,7 +436,7 @@ fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     if compiler.contains("aarch64") || target().is_some_and(|target| target.contains("aarch64")) {
         command.arg("-Wl,--no-undefined");
     }
-    command.arg("-shared").arg("-o").arg(library).args(objects);
+    command.arg("-shared").arg("-o").arg(library).args(objects).args(&libs);
     if !windows && compiler.contains("gcc") {
         command.arg("-lgcc");
     }

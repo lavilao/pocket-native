@@ -31,9 +31,24 @@ fi
 mkdir -p "$out/.work-android"
 llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
 sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
-[ -n "${LLVM_ZIP:-}" ] && [ -f "$LLVM_ZIP" ] || { echo "LLVM_ZIP names llvm-$llvm-android.zip, which kit/build-llvm.sh android makes"; exit 2; }
-[ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_ZIP isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
-cp "$LLVM_ZIP" "$out/.work-android/llvm-$llvm-android.zip"
+if [ "$abi" = armeabi-v7a ]; then
+    asset="llvm-$llvm-android-armv7.zip"
+    made="kit/build-llvm.sh android32"
+else
+    asset="llvm-$llvm-android.zip"
+    made="kit/build-llvm.sh android"
+fi
+[ -n "${LLVM_ZIP:-}" ] && [ -f "$LLVM_ZIP" ] || { echo "LLVM_ZIP names $asset, which $made makes"; exit 2; }
+if [ "$abi" = armeabi-v7a ]; then
+    # the armv7 compiler is built with the APK that carries it, so its hash
+    # comes from the file that build wrote beside it, and goes in the app too
+    [ -f "$LLVM_ZIP.sha256" ] || { echo "$(basename "$LLVM_ZIP").sha256, which $made writes, is missing"; exit 2; }
+    [ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$(cut -c1-64 "$LLVM_ZIP.sha256")" ] || { echo "$LLVM_ZIP isn't the compiler its .sha256 is for"; exit 2; }
+    cp "$LLVM_ZIP.sha256" "$out/.work-android/$asset.sha256"
+else
+    [ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_ZIP isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
+fi
+cp "$LLVM_ZIP" "$out/.work-android/$asset"
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")
