@@ -24,15 +24,15 @@ esac
 cd /src
 cargo build --release --locked --target "$target" -p pocket-native-android
 "$NDK_BIN/llvm-strip" -o /work/libpocketnative.so "$CARGO_TARGET_DIR/$target/release/libpocketnative.so"
-# the profiles, without the overrides beside some of them
-rm -rf /work/assets && mkdir -p /work/assets/titles
-for profile in titles/*/profile.toml; do
-    mkdir -p "/work/assets/$(dirname "$profile")"
-    cp "$profile" "/work/assets/$profile"
-done
+# the titles: profiles, and the overrides and shader lists a game built
+# on the phone takes
+rm -rf /work/assets && mkdir -p /work/assets
+cp -r titles /work/assets/
 # the licenses, as the kit puts them beside the program
 python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native-android "$target" >/dev/null
 cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
+# the compiler a game is built with on the phone
+cp /work/llvm-*-android.zip /work/assets/
 label="Pocket Native"
 [ "$package" = io.github.pocketnative ] || label="Pocket Native (test)"
 bash scripts/android/make_apk.sh "$package" "$label" /work/libpocketnative.so /work/assets "$out" "$keystore" "$abi"

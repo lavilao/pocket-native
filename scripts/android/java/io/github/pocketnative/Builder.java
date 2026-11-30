@@ -1,0 +1,412 @@
+package io.github.pocketnative;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.Uri;
+import android.os.IBinder;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.ResultReceiver;
+import android.os.StatFs;
+import android.system.ErrnoException;
+import android.system.Os;
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.Writer;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Builds a game on the phone from a ROM, in a process of its own kept up by
+ * a notification: the C compiler downloaded once, the kit's build of the
+ * game through libpocketnative.so, and the game's folder left as
+ * games/.built-<title id> for the launcher to take in.
+ */
+public final class Builder extends Service {
+    static {
+        System.loadLibrary("pocketnative");
+    }
+
+    /** "blocked", "warned" or "fine", how many files at once, and why, a line each. */
+    static native String judge();
+
+    /** the error, or null when it built. */
+    private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
+
+    static final String LLVM = "18.1.8";
+    /** the zip's SHA-256, it being a program the app runs, packed in the app. */
+    private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
+    private static final String CHANNEL = "build";
+    private static final int SHOWN = 1;
+    private static final long LOG_LIMIT = 4 << 20;
+
+    private static volatile boolean busy;
+    private Notification.Builder shown;
+    private long lastShown;
+    private Writer log;
+    private long logged;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        ArrayList<String> roms = intent == null ? null : intent.getStringArrayListExtra("roms");
+        if (busy || roms == null || roms.isEmpty()) {
+            return START_NOT_STICKY;
+        }
+        busy = true;
+        ArrayList<String> names = intent.getStringArrayListExtra("names");
+        receiver = intent.getParcelableExtra("receiver");
+        count = roms.size();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Building games", NotificationManager.IMPORTANCE_LOW));
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, Launcher.class), PendingIntent.FLAG_IMMUTABLE);
+        shown = new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("Building games")
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true);
+        startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        String keys = intent.getStringExtra("keys");
+        int jobs = intent.getIntExtra("jobs", 1);
+        precache = intent.getBooleanExtra("precache", true);
+        File games = new File(intent.getStringExtra("games"));
+        new Thread(() -> {
+            int built = 0;
+            StringBuilder failed = new StringBuilder();
+            try {
+                games.mkdirs();
+                log = new FileWriter(new File(games, "build.log"));
+            } catch (IOException ignored) {
+            }
+            File tools = null;
+            try {
+                tools = toolchain();
+            } catch (IOException | ErrnoException error) {
+                note(error.toString());
+                name = "The C compiler";
+                failed.append(name).append(": ").append(error.getMessage()).append('\n');
+                Bundle done = said();
+                done.putString("error", error.getMessage());
+                tell(GAME_DONE, done);
+            }
+            for (index = 0; tools != null && index < count; index++) {
+                name = names.get(index);
+                shown.setContentTitle("Building " + name + (count > 1 ? " (" + (index + 1) + " of " + count + ")" : ""));
+                note("== " + name);
+                String error = run(Uri.parse(roms.get(index)), name, tools, keys, jobs, games);
+                if (error == null) {
+                    built++;
+                } else {
+                    failed.append(name).append(": ").append(error).append('\n');
+                }
+                Bundle done = said();
+                done.putString("error", error);
+                tell(GAME_DONE, done);
+            }
+            try {
+                if (log != null) {
+                    log.close();
+                }
+            } catch (IOException ignored) {
+            }
+            shareLog(new File(games, "build.log"));
+            String title = built == count ? (count == 1 ? "Built " + name : "Built all " + count + " games") : "Built " + built + " of " + count + " games";
+            String words = failed.length() == 0 ? "Open Pocket Native to play" : failed + "The build's log is pocket-native-build.log in Downloads.";
+            shown.setOngoing(false).setProgress(0, 0, false).setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(title).setContentText(words).setStyle(new Notification.BigTextStyle().bigText(words));
+            stopForeground(STOP_FOREGROUND_DETACH);
+            manager.notify(SHOWN, shown.build());
+            Bundle finished = said();
+            finished.putInt("built", built);
+            tell(FINISHED, finished);
+            busy = false;
+            stopSelf();
+        }).start();
+        return START_NOT_STICKY;
+    }
+
+    /** what the launcher's build page hears: the game, of how many, and how it goes. */
+    private static final int PROGRESS = 1, GAME_DONE = 2, FINISHED = 3;
+    private ResultReceiver receiver;
+    /** the shaders a game's models need listed, for it to build them when it first starts. */
+    private boolean precache = true;
+    private volatile int index, count;
+    private volatile String name = "";
+
+    private Bundle said() {
+        Bundle data = new Bundle();
+        data.putInt("index", index);
+        data.putInt("count", count);
+        data.putString("name", name);
+        return data;
+    }
+
+    private void tell(int code, Bundle data) {
+        if (receiver != null) {
+            receiver.send(code, data);
+        }
+    }
+
+    private String run(Uri rom, String name, File tools, String keys, int jobs, File games) {
+        File work = new File(getNoBackupFilesDir(), "build");
+        File out = new File(games, ".building");
+        try {
+            Launcher.deleteAll(work);
+            Launcher.deleteAll(out);
+            if (!work.mkdirs() || !out.mkdirs()) {
+                return "could not make the folders to build in";
+            }
+            File game;
+            if ("file".equals(rom.getScheme())) {
+                // a game in the list built again: from its own copy, with
+                // what playing it taught, the places it interpreted and the
+                // shaders it built, where the kit reads them
+                game = new File(rom.getPath());
+                File folder = game.getParentFile();
+                File into = new File(out, "Pocket Native/pocket-native/games/" + folder.getName());
+                for (String learned : new String[] {"title.hints", "data/shaders.txt"}) {
+                    File from = new File(folder, learned);
+                    if (from.isFile()) {
+                        try (InputStream in = new java.io.FileInputStream(from)) {
+                            Launcher.copyFile(in, new File(into, learned));
+                        }
+                    }
+                }
+                if (new StatFs(work.getPath()).getAvailableBytes() < (3L << 30) + game.length()) {
+                    return "not enough free storage, building it again needs " + ((3L << 30) + game.length()) / (1 << 30) + " GB";
+                }
+            } else {
+                try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(rom, "r")) {
+                    if (fd == null) {
+                        return "could not open the game";
+                    }
+                    // the game copied in, the C and what it compiles to, and
+                    // the game decrypted when it is encrypted, besides the
+                    // game copied out
+                    long size = fd.getStatSize();
+                    long needed = 2 * size + (3L << 30);
+                    if (new StatFs(work.getPath()).getAvailableBytes() < needed || new StatFs(out.getPath()).getAvailableBytes() < size) {
+                        return "not enough free storage, building it needs " + (needed + size) / (1 << 30) + " GB";
+                    }
+                    // a copy of its own to build from, by a name that keeps
+                    // its kind: the picked file opens only through the
+                    // descriptor given for it, not again by its path
+                    String kind = name.contains(".") ? name.substring(name.lastIndexOf('.')).toLowerCase() : ".3ds";
+                    game = new File(work, "game" + kind);
+                    try (InputStream in = new java.io.FileInputStream(fd.getFileDescriptor()); OutputStream to = new FileOutputStream(game)) {
+                        byte[] buffer = new byte[4 << 20];
+                        long copied = 0;
+                        int read;
+                        while ((read = in.read(buffer)) > 0) {
+                            to.write(buffer, 0, read);
+                            copied += read;
+                            show("Copying the game in", (int) (copied >> 20), (int) Math.max(1, size >> 20));
+                        }
+                    }
+                }
+            }
+            String[] paths = {game.getPath(), out.getPath(), getFilesDir().getPath(), new File(work, "kit").getPath(), keys == null ? "" : keys, tools.getPath()};
+            String error = build(paths, jobs, precache, this);
+            if (error != null) {
+                note(error);
+                return error;
+            }
+            File[] built = new File(out, "Pocket Native/pocket-native/games").listFiles();
+            if (built == null || built.length != 1) {
+                return "the build left no game";
+            }
+            // which Pocket Native built it, for Update games to tell, there
+            // before the launcher can take it
+            try (OutputStream stamp = new FileOutputStream(new File(built[0], "built.txt"))) {
+                stamp.write(getPackageManager().getPackageInfo(getPackageName(), 0).versionName.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            }
+            File settled = new File(games, ".built-" + built[0].getName());
+            Launcher.deleteAll(settled);
+            if (!built[0].renameTo(settled)) {
+                return "could not move the game into place";
+            }
+            return null;
+        } catch (IOException error) {
+            note(error.toString());
+            return error.getMessage();
+        } finally {
+            Launcher.deleteAll(out);
+            Launcher.deleteAll(work);
+        }
+    }
+
+    /** the compiler the app came with, unpacked and checked the first time. */
+    private File toolchain() throws IOException, ErrnoException {
+        File dir = new File(getFilesDir(), "llvm-" + LLVM);
+        if (new File(dir, "bin/llvm").isFile()) {
+            return dir;
+        }
+        File part = new File(getFilesDir(), "llvm.part");
+        Launcher.deleteAll(part);
+        note("== unpacking the C compiler, LLVM " + LLVM + ", once");
+        shown.setContentText("Unpacking the C compiler, once");
+        getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException error) {
+            throw new IOException(error);
+        }
+        InputStream source;
+        try {
+            source = getAssets().open("llvm-" + LLVM + "-android.zip");
+        } catch (IOException error) {
+            throw new IOException("this app was built without the C compiler, so it can't build games");
+        }
+        try (InputStream raw = new DigestInputStream(new BufferedInputStream(source), digest);
+             ZipInputStream zip = new ZipInputStream(raw)) {
+            String root = part.getCanonicalPath() + File.separator;
+            byte[] buffer = new byte[1 << 16];
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                File to = new File(part, entry.getName());
+                if (!to.getCanonicalPath().startsWith(root)) {
+                    throw new IOException("the compiler's zip names a file outside it");
+                }
+                if (entry.isDirectory()) {
+                    to.mkdirs();
+                    continue;
+                }
+                to.getParentFile().mkdirs();
+                try (OutputStream file = new FileOutputStream(to)) {
+                    int read;
+                    while ((read = zip.read(buffer)) > 0) {
+                        file.write(buffer, 0, read);
+                    }
+                }
+                // Android loads code only from files that can't be written
+                to.setReadOnly();
+            }
+            while (raw.read(buffer) > 0) {
+                // the rest of the zip, for its digest
+            }
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest.digest()) {
+            hex.append(String.format("%02x", b));
+        }
+        if (!hex.toString().equals(LLVM_SHA256)) {
+            Launcher.deleteAll(part);
+            throw new IOException("the compiler packed in this app isn't the one it expects");
+        }
+        for (String alias : new String[] {"clang", "ld.lld", "llvm-strip"}) {
+            Os.symlink("llvm", new File(part, "bin/" + alias).getPath());
+        }
+        if (!part.renameTo(dir)) {
+            throw new IOException("could not put the compiler in place");
+        }
+        return dir;
+    }
+
+    /** the build's log copied into Downloads as pocket-native-build.log, to send from there. */
+    private void shareLog(File built) {
+        if (!built.isFile()) {
+            return;
+        }
+        android.content.ContentResolver resolver = getContentResolver();
+        android.net.Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        String where = android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?";
+        try {
+            resolver.delete(downloads, where, new String[] {"pocket-native-build.log"});
+        } catch (SecurityException ignored) {
+            // one an earlier install left, which stays beside the new one
+        }
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-build.log");
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+        Uri copy = resolver.insert(downloads, values);
+        if (copy == null) {
+            return;
+        }
+        try (InputStream in = new java.io.FileInputStream(built); OutputStream out = resolver.openOutputStream(copy)) {
+            byte[] buffer = new byte[1 << 16];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    /** a line of the build's, for its log and the notification. */
+    synchronized void note(String line) {
+        try {
+            if (log != null && logged < LOG_LIMIT) {
+                log.write(line + "\n");
+                log.flush();
+                logged += line.length() + 1;
+            }
+        } catch (IOException ignored) {
+        }
+        if (line.startsWith("== ")) {
+            show(line.substring(3), 0, 0);
+        }
+    }
+
+    synchronized void compiled(int done, int total) {
+        show("Compiling, " + done + " of " + total + " files", done, total);
+    }
+
+    private void show(String text, int done, int total) {
+        long now = System.currentTimeMillis();
+        if (shown == null || (now - lastShown < 500 && done != total && total != 0)) {
+            return;
+        }
+        lastShown = now;
+        shown.setContentText(text).setProgress(total, done, total == 0);
+        getSystemService(NotificationManager.class).notify(SHOWN, shown.build());
+        Bundle data = said();
+        data.putInt("done", done);
+        data.putInt("of", total);
+        data.putString("note", text);
+        tell(PROGRESS, data);
+    }
+
+    /** a file the build needs, the system font and the Mii placeholder; null when it can't be had. */
+    byte[] fetch(String url) {
+        try {
+            HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+            try (InputStream in = connection.getInputStream()) {
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[1 << 16];
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    bytes.write(buffer, 0, read);
+                }
+                return bytes.toByteArray();
+            } finally {
+                connection.disconnect();
+            }
+        } catch (IOException error) {
+            note("could not download " + url + ", " + error.getMessage());
+            return null;
+        }
+    }
+}

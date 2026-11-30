@@ -41,7 +41,7 @@ pull requests:
   Stretch filling both displays on two-screen handhelds ([#32](https://github.com/whovian64/pocket-native/pull/32))
   the device's motion sensors on Android ([#53](https://github.com/whovian64/pocket-native/pull/53))
   and texture packs ([#52](https://github.com/whovian64/pocket-native/pull/52))
-- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3))
+- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3), [#97](https://github.com/whovian64/pocket-native/pull/97))
   the script that rebuilds every game built before ([#34](https://github.com/whovian64/pocket-native/pull/34))
   and Bravely Default's real-time GPU ([#67](https://github.com/whovian64/pocket-native/pull/67))
 - **Kvn0l**: the Monster Hunter 4 Ultimate profile
@@ -54,6 +54,8 @@ pull requests:
 - **birgitzprinz**: the RG351P/M's OSH PB pad ([#45](https://github.com/whovian64/pocket-native/pull/45))
 - **AleWiccan**: TrimUI handhelds on their stock firmware's PowerVR driver ([#70](https://github.com/whovian64/pocket-native/pull/70))
 - **buffgwen**: nuubOS's Wayland window ([#82](https://github.com/whovian64/pocket-native/pull/82))
+- **Marlos001**: homebrew saves on the SD card ([#78](https://github.com/whovian64/pocket-native/pull/78))
+  and vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87))
 
 ## Menu font
 

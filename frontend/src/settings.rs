@@ -8,6 +8,29 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zakuro_core::services::cfg::{LANGUAGE_ENGLISH, REGION_USA};
 
+#[path = "../../recompiler/src/phone.rs"]
+#[allow(dead_code)]
+mod phone;
+
+/// a device with power to spare, a PC's processor or an A78's or newer
+/// with 6.5 GB or more: fewer speed hacks, twice the resolution and up to
+/// 60 pictures a second by default. ZAKURO_STRONG=0 or 1 says instead.
+pub fn strong() -> bool {
+    static STRONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRONG.get_or_init(|| match std::env::var("ZAKURO_STRONG").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => {
+            let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+            let (cpuinfo, meminfo) = (read("/proc/cpuinfo"), read("/proc/meminfo"));
+            let kib = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+            let strong = if cpuinfo.contains("vendor_id") { kib >= 6_815_744 } else { phone::judge(&cpuinfo, &meminfo).tier == phone::Tier::Fine };
+            log::info!("{} device, its defaults", if strong { "a strong" } else { "a small" });
+            strong
+        }
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     BigTop,
@@ -96,6 +119,7 @@ pub enum Buttons {
 pub enum Stick {
     CirclePad,
     Dpad,
+    Touch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,14 +213,14 @@ impl Default for Settings {
             smooth: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
-            resolution: 1.0,
+            resolution: if strong() { 2.0 } else { 1.0 },
             interpolate_to: 0,
             show_fps: false,
             show_clock: true,
             show_building: true,
             show_saving: true,
             rotation: Rotation::Auto,
-            frame_cap: 30,
+            frame_cap: if strong() { 60 } else { 30 },
             power: Power::Performance,
             touch_speed: Speed::Normal,
             cursor: Cursor::Auto,
@@ -207,7 +231,7 @@ impl Default for Settings {
             reverse_tilt_x: false,
             reverse_tilt_y: false,
             touch_controls: cfg!(target_os = "android"),
-            name: "Zakuro".into(),
+            name: "Player".into(),
         }
     }
 }
@@ -226,6 +250,7 @@ pub struct GameSettings {
     /// the screens' layout and swap the game was last left in.
     pub layout: Option<Layout>,
     pub swapped: Option<bool>,
+    pub frame_cap: Option<u32>,
     /// the game's own buttons: a 3DS button, by name, to the handheld's that
     /// presses it, the others as the controls set them.
     pub buttons: BTreeMap<String, Key>,
@@ -247,7 +272,7 @@ pub enum Key {
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, buttons: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, buttons: BTreeMap::new() }
     }
 }
 
@@ -331,25 +356,34 @@ pub struct Advanced {
     /// draws them on the GPU with the generic stand-in fragment, the geometry
     /// there and the materials left out, "skip" leaves them out.
     pub crashed_shaders: String,
+    /// a New 3DS game's third core on a thread of its own, beside the
+    /// first's: an experiment.
+    pub third_core: bool,
+    /// the console's second core so too, slower for most games: what runs
+    /// there is mostly what the first waits for.
+    pub second_core: bool,
 }
 
 impl Default for Advanced {
     fn default() -> Self {
+        // a strong device's the more exact way, which cost Kid Icarus 40% of
+        // its speed in a PC probe
+        let small = !strong();
         Advanced {
-            skip_bottom: true,
+            skip_bottom: small,
             skip_right_eye: true,
             frame_skip: 3,
             shown_only: false,
             fast: true,
-            quick_checks: true,
-            half_precision: true,
-            plain_math: true,
+            quick_checks: small,
+            half_precision: small,
+            plain_math: small,
             tile_copies: true,
             gpu_clears: true,
             gpu_arrays: true,
-            trust_meshes: true,
-            trust_textures: true,
-            small_cache: true,
+            trust_meshes: small,
+            trust_textures: small,
+            small_cache: small,
             cull: true,
             gpu_drawing: true,
             gpu_vertices: true,
@@ -369,10 +403,12 @@ impl Default for Advanced {
             prewarm: true,
             read_ahead: true,
             background_shaders: true,
-            stand_ins: false,
+            stand_ins: !small,
             separable_shaders: false,
             new3ds: false,
             crashed_shaders: String::new(),
+            third_core: false,
+            second_core: false,
         }
     }
 }
@@ -400,6 +436,8 @@ impl Advanced {
             exact_events: true,
             background_shaders: false,
             separable_shaders: false,
+            third_core: false,
+            second_core: false,
             ..self
         }
     }
@@ -441,6 +479,8 @@ impl Advanced {
             ("ZAKURO_SYNC_SHADERS", !self.background_shaders),
             ("ZAKURO_STAND_INS", self.stand_ins),
             ("ZAKURO_SEPARABLE_SHADERS", self.separable_shaders),
+            ("ZAKURO_THIRD_CORE", self.third_core),
+            ("ZAKURO_SECOND_CORE", self.second_core),
         ] {
             if on {
                 std::env::set_var(variable, "1");

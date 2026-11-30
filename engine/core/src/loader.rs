@@ -19,6 +19,12 @@ pub enum LoadError {
 /// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
+/// the regions the game's SMDH lets it run in, one bit each from Japan's.
+pub fn region_lockout(path: impl AsRef<std::path::Path>) -> Option<u32> {
+    let title = Title::load(path).ok()?;
+    Some(u32::from_le_bytes(title.exefs_file("icon")?.get(0x2018..0x201C)?.try_into().ok()?))
+}
+
 pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
     let mut title = Title::load(path)?;
     // the update beside the game attaches before anything reads the
@@ -40,8 +46,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     // 3DS has it; a New 3DS is one all the way through
     let n3ds_memory = zakuro_fs::n3ds_application_memory(exheader.n3ds_system_mode);
     // the New 3DS's own games have their unique ids from 0xF7000, as
-    // Xenoblade Chronicles 3D, whose header still says Old 3DS
-    let n3ds_only = (0xF7000..0xF8000).contains(&(title.program_id() >> 8 & 0xF_FFFF));
+    // Xenoblade Chronicles 3D, whose header still says Old 3DS, or a KTR
+    // product code, as Minecraft's, which panics in an Old 3DS's memory
+    let n3ds_only = (0xF7000..0xF8000).contains(&(title.program_id() >> 8 & 0xF_FFFF)) || title.ncch.product_code.starts_with("KTR");
     config.new3ds = title.ncch.platform() == 2 || n3ds_only || config.new3ds && n3ds_memory.is_some();
     if config.new3ds {
         config.model = ConsoleModel::New3ds;
@@ -94,7 +101,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
             match crate::recompiled::Library::linked(linked) {
                 Ok(library) => {
                     log::info!("running the recompiled code linked in, {}", library.describe());
-                    system.recompiled = Some(library);
+                    system.recompiled = Some(std::sync::Arc::new(library));
                 }
                 Err(error) => log::warn!("could not use the code linked in, {error}, interpreting everything"),
             }
@@ -114,7 +121,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                 match opened {
                     Ok(library) => {
                         log::info!("running recompiled code from {}, {}", path.display(), library.describe());
-                        system.recompiled = Some(library);
+                        system.recompiled = Some(std::sync::Arc::new(library));
                         let text = exheader_text(&title);
                         system.hints = Some(crate::hints::Hints::new(&path, text));
                     }
@@ -359,8 +366,12 @@ fn map_code(system: &mut System, title: &Title) -> Result<(), LoadError> {
         // segment's real size and its page-aligned size is defined.
         system.memory.zero_physical(block.addr, mapped_size);
 
+        // .text and .rodata in whole pages, as the console maps them: a
+        // translation's patch puts its code in the padding after .text.
+        // .data's stays zero, .bss starts there
         let start = source_offset as usize;
-        let end = start + info.size as usize;
+        let whole = if name == ".data" { info.size } else { mapped_size } as usize;
+        let end = (start + whole).min(code.len()).max(start + info.size as usize);
         let bytes = code.get(start..end).ok_or(LoadError::ShortCodeImage)?;
         // the write has to go to physical memory, .text and .rodata are about
         // to be visible to the guest without write permission.

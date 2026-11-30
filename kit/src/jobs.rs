@@ -1,7 +1,7 @@
 //! the kit's scripts run from the window: a build, a rebuild of every game,
 //! an update, their lines read as they come for the progress they tell.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -39,6 +39,9 @@ pub struct Job {
     places: (PathBuf, PathBuf),
     lines: Receiver<String>,
     pub log: Vec<String>,
+    /// the log as it comes, in the build folder, which a crash of the PC
+    /// leaves what was said up to it in.
+    file: Option<std::fs::File>,
     pub games: Vec<GameProgress>,
     /// how many games the job was given, when it knows.
     pub expected: usize,
@@ -113,7 +116,7 @@ fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
 }
 
 /// the script for a job on this system, and its arguments.
-fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, roms: &[PathBuf]) -> Command {
+fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> Command {
     let script = match kind {
         Kind::Build => "build",
         Kind::Rebuild => "batch-rebuild",
@@ -149,18 +152,20 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
     if kind == Kind::Build {
         command.args(roms);
     }
-    if precache {
-        command.env("PN_PRECACHE", "1");
-    } else {
-        command.env_remove("PN_PRECACHE");
+    for (variable, on) in [("PN_PRECACHE", precache), ("PN_GAME_ONLY", game_only)] {
+        if on {
+            command.env(variable, "1");
+        } else {
+            command.env_remove(variable);
+        }
     }
     command.current_dir(kit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
 
 impl Job {
-    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, roms: &[PathBuf]) -> std::io::Result<Job> {
-        let mut child = command(kit, kind, out, keys, precache, roms).spawn()?;
+    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> std::io::Result<Job> {
+        let mut child = command(kit, kind, out, keys, precache, game_only, roms).spawn()?;
         let (send, lines) = channel();
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let send = send.clone();
@@ -187,6 +192,7 @@ impl Job {
             places: (kit.to_path_buf(), out.to_path_buf()),
             lines,
             log: Vec::new(),
+            file: std::fs::File::create(out.join("pocket-native-kit-log.txt")).ok(),
             games: Vec::new(),
             expected: if kind == Kind::Build { roms.len() } else { 0 },
             finished: None,
@@ -198,6 +204,9 @@ impl Job {
         let mut changed = false;
         while let Ok(line) = self.lines.try_recv() {
             self.read(&line);
+            if let Some(file) = &mut self.file {
+                let _ = writeln!(file, "{line}");
+            }
             self.log.push(line);
             changed = true;
         }
@@ -343,9 +352,16 @@ pub enum Engine {
     Missing,
     Stopped(&'static str),
     Running(&'static str),
+    /// the kit carries its programs and builds on this PC, the compiler
+    /// downloaded on the first build.
+    Native,
 }
 
-pub fn engine() -> Engine {
+pub fn engine(kit: &Path) -> Engine {
+    let recomp = kit.join("bin").join(if cfg!(windows) { "3dsrecomp.exe" } else { "3dsrecomp" });
+    if recomp.is_file() && kit.join("bin").join("aarch64").join("pocket-native").is_file() {
+        return Engine::Native;
+    }
     let order = if cfg!(windows) { ["docker", "podman"] } else { ["podman", "docker"] };
     let Some(name) = order.into_iter().find(|name| quiet(name).arg("--version").status().is_ok_and(|s| s.success())) else { return Engine::Missing };
     if quiet(name).arg("info").status().is_ok_and(|s| s.success()) {
@@ -406,7 +422,7 @@ mod tests {
     fn job_reading(lines: &[&str]) -> Job {
         let child = Command::new("true").spawn().expect("true runs");
         let (_send, receiver) = channel();
-        let mut job = Job { kind: Kind::Build, child, lines: receiver, log: Vec::new(), games: Vec::new(), expected: 2, finished: None };
+        let mut job = Job { kind: Kind::Build, child, lines: receiver, log: Vec::new(), games: Vec::new(), expected: 2, finished: None, file: None };
         for line in lines {
             job.read(line);
         }

@@ -33,16 +33,21 @@ trait Device {
 
 pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>) {
     std::thread::spawn(move || {
+        // the device opens once the game's sound comes, after its shaders
+        // are prepared: one left open and silent through minutes of that
+        // came up mute on some systems
+        let Ok(start) = samples.recv() else { return };
         let Some(mut device) = open() else {
             for _ in samples {}
             return;
         };
+        let mut start = Some(start);
         let mut pacer = Pacer::new(device.target(), device.catch_up());
         let mut since_log = std::time::Instant::now();
         loop {
             // half a second with nothing, the game paused or the app away,
             // and the device stops until sound comes again
-            let first = match samples.recv_timeout(std::time::Duration::from_millis(500)) {
+            let first = match start.take().map(Ok).unwrap_or_else(|| samples.recv_timeout(std::time::Duration::from_millis(500))) {
                 Ok(first) => first,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     device.idle(true);
@@ -65,8 +70,9 @@ pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>) {
             let behind = pacer.take(device.as_mut(), &input);
             if since_log.elapsed() >= std::time::Duration::from_secs(30) {
                 log::info!(
-                    "sound {:.0} ms behind, stretched {:.2} times, {} ms left out to catch up, {} underruns so far",
+                    "sound {:.0} ms behind, stretched {:.2} times (aiming at {:.2}), {} ms left out to catch up, {} underruns so far",
                     behind / AUDIO_SAMPLE_RATE * 1000.0,
+                    pacer.applied,
                     pacer.ratio,
                     (std::mem::take(&mut pacer.dropped) as f64 / AUDIO_SAMPLE_RATE * 1000.0) as u64,
                     device.underruns()
@@ -87,6 +93,8 @@ struct Pacer {
     over: f64,
     to: f64,
     ratio: f64,
+    /// the ratio last applied, 1 when the sound went out as it came.
+    applied: f64,
     chunk: Vec<[i16; 2]>,
     /// frames left out since the last look.
     dropped: usize,
@@ -95,7 +103,7 @@ struct Pacer {
 impl Pacer {
     fn new(target_seconds: f64, (over, to): (f64, f64)) -> Pacer {
         let frames = |seconds: f64| AUDIO_SAMPLE_RATE * seconds;
-        Pacer { stretch: Stretch::default(), target: frames(target_seconds), over: frames(over), to: frames(to), ratio: 1.0, chunk: Vec::new(), dropped: 0 }
+        Pacer { stretch: Stretch::default(), target: frames(target_seconds), over: frames(over), to: frames(to), ratio: 1.0, applied: 1.0, chunk: Vec::new(), dropped: 0 }
     }
 
     /// takes the title's newest sound to the device, and says how many of
@@ -112,8 +120,14 @@ impl Pacer {
         }
         let wanted = (1.0 + (self.target - behind) / self.target).clamp(0.75, 2.5);
         self.ratio += (wanted - self.ratio) * 0.1;
+        // within half the target either way, past what the stretcher holds
+        // back, the sound goes out as it came: every stretched segment is a
+        // splice, and a steady one every 23 ms made a game's square waves
+        // choppy
+        let ratio = if (behind - self.target).abs() < self.target / 2.0 + (SEGMENT + SEEK) as f64 { 1.0 } else { self.ratio };
+        self.applied = ratio;
         self.chunk.clear();
-        self.stretch.stretch(self.ratio, &mut self.chunk);
+        self.stretch.stretch(ratio, &mut self.chunk);
         device.write(&self.chunk);
         behind
     }
@@ -138,6 +152,8 @@ struct Alsa {
     write: unsafe extern "C" fn(*mut u8, *const u8, u64) -> i64,
     recover: unsafe extern "C" fn(*mut u8, i32, i32) -> i32,
     delay: unsafe extern "C" fn(*mut u8, *mut i64) -> i32,
+    /// whether the device was found broken past recovering, said once.
+    broken: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -166,7 +182,7 @@ impl Alsa {
                 get(pcm, &mut buffer, &mut period);
                 log::info!("sound at {} Hz, the device buffering {buffer} samples in periods of {period}", AUDIO_SAMPLE_RATE.round());
             }
-            Some(Alsa { _library: alsa, pcm, write, recover, delay })
+            Some(Alsa { _library: alsa, pcm, write, recover, delay, broken: false })
         }
     }
 }
@@ -201,7 +217,12 @@ impl Device for Alsa {
             let written = unsafe { (self.write)(self.pcm, frames[done..].as_ptr().cast(), (frames.len() - done) as u64) };
             if written < 0 {
                 // SAFETY: as above
-                if unsafe { (self.recover)(self.pcm, written as i32, 1) } < 0 {
+                let recovered = unsafe { (self.recover)(self.pcm, written as i32, 1) };
+                if recovered < 0 {
+                    if !self.broken {
+                        log::warn!("the sound device failed ({written}) and did not recover ({recovered}), sound stops");
+                        self.broken = true;
+                    }
                     break;
                 }
             } else {
@@ -358,7 +379,7 @@ impl Stretch {
                 break;
             }
             let mut best = (f32::MIN, base);
-            if self.tail.is_empty() {
+            if self.tail.is_empty() || ratio == 1.0 {
                 best.1 = base;
             } else {
                 for start in (base.saturating_sub(SEEK)..=base + SEEK).step_by(4) {
@@ -498,6 +519,43 @@ mod tests {
     fn a_fast_title_does_not_drift() {
         let behind = run(4096, 1.05, 5.0, true);
         assert!(behind < 0.25, "{:.0} ms behind after five minutes", behind * 1000.0);
+    }
+
+    /// at one to one the sound goes out as it came, a square wave of a
+    /// game's music with no splice in it
+    #[test]
+    fn unstretched_sound_goes_out_as_it_came() {
+        let square: Vec<[i16; 2]> = (0..48_000).map(|i| if (i / 37) % 2 == 0 { [6000; 2] } else { [-6000; 2] }).collect();
+        let mut stretch = Stretch::default();
+        let mut out = Vec::new();
+        for chunk in square.chunks(547) {
+            stretch.feed(chunk);
+            stretch.stretch(1.0, &mut out);
+        }
+        assert!(out.len() > 40_000);
+        assert!(out == square[..out.len()], "spliced at {:?}", out.iter().zip(&square).position(|(a, b)| a != b));
+    }
+
+    /// a device that keeps the sound at the target hears it as it came,
+    /// a square wave of a game's music with no splice in it
+    #[test]
+    fn sound_near_the_target_goes_out_as_it_came() {
+        struct Steady(Vec<[i16; 2]>);
+        impl Device for Steady {
+            fn queued(&mut self) -> i64 {
+                (AUDIO_SAMPLE_RATE * 0.1) as i64
+            }
+            fn write(&mut self, frames: &[[i16; 2]]) {
+                self.0.extend_from_slice(frames);
+            }
+        }
+        let square: Vec<[i16; 2]> = (0..96_000).map(|i| if (i / 37) % 2 == 0 { [6000; 2] } else { [-6000; 2] }).collect();
+        let (mut device, mut pacer) = (Steady(Vec::new()), Pacer::new(0.1, (0.4, 0.1)));
+        for chunk in square.chunks(545) {
+            pacer.take(&mut device, chunk);
+        }
+        assert!(device.0.len() > 80_000);
+        assert!(device.0 == square[..device.0.len()], "spliced at {:?}", device.0.iter().zip(&square).position(|(a, b)| a != b));
     }
 
     #[test]

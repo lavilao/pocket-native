@@ -341,7 +341,7 @@ fn fallback(out: &mut String, w: &Writer, at: u32) {
 
 /// goes on at the ARM address in w22, as the C's dispatch does.
 fn dispatch(out: &mut String, w: &Writer) {
-    jump_to(out, w);
+    jump_to(out, w, false);
 }
 
 /// a return to the address in w22, which may switch to Thumb: to a
@@ -368,23 +368,83 @@ fn return_to(out: &mut String, w: &Writer) {
 }
 
 /// a jump to the address in w22, which may switch to Thumb, through the
-/// C's dispatch.
-fn jump_to(out: &mut String, w: &Writer) {
+/// C's dispatch, or the function there when cached, as for a jump through
+/// a register or a load of pc.
+fn jump_to(out: &mut String, w: &Writer, cached: bool) {
     w.spill(out);
-    // to a translated block of this function straight, its flags kept
-    let c = w.local();
+    let (c, flushed, found) = (w.local(), w.local(), w.local());
     emit!(out, "{TEST_MARK}tbnz w22, #0, {c}");
-    emit!(out, "\tand w16, w22, #0xfffffffc");
-    if w.relative {
-        emit!(out, "\tsub w16, w16, w27");
+    // to a translated block of this function straight, its flags kept, x15
+    // none when there is no such block
+    let local = |out: &mut String| {
+        emit!(out, "\tand w16, w22, #0xfffffffc");
+        if w.relative {
+            emit!(out, "\tsub w16, w16, w27");
+        }
+        emit!(out, "\tmrs x23, nzcv");
+        emit!(out, "\tbl {}", w.stub(4));
+        emit!(out, "\tmsr nzcv, x23");
+    };
+    if w.relative || !cached {
+        local(out);
+        emit!(out, "\tcbz x15, {c}");
+    } else {
+        // a translated function of the executable, as a virtual call's tail
+        // is, called the way jump calls a known one: its way in, or that
+        // there is none, kept beside the jump once found
+        let (missed, known, over, stale) = (w.local(), w.local(), w.local(), w.stale.get());
+        let cache = format!("{}k", w.local());
+        emit!(out, "\tadrp x16, {cache}");
+        emit!(out, "\tadd x16, x16, :lo12:{cache}");
+        emit!(out, "\tldr w17, [x16]");
+        emit!(out, "\tsub w17, w17, w22");
+        emit!(out, "\tcbnz w17, {missed}");
+        emit!(out, "\tldr x16, [x16, #8]");
+        emit!(out, "\tcbz x16, {known}");
+        emit!(out, "\tadd w28, w28, #1");
+        emit!(out, "\tsub w17, w28, #{}", DEPTH_LIMIT + 1);
+        emit!(out, "{TEST_MARK}tbz w17, #31, {over}");
+        emit!(out, "\tblr x16");
+        w.stale.set(true);
+        emit!(out, "\tcbz x26, {}", w.stub(3));
+        emit!(out, "\tsub w28, w28, #1");
+        return_to(out, w);
+        w.stale.set(stale);
+        emit!(out, "{missed}:");
+        local(out);
+        emit!(out, "\tcbnz x15, {found}");
+        emit!(out, "\tpn_flush");
+        emit!(out, "\tadrp x0, {cache}");
+        emit!(out, "\tadd x0, x0, :lo12:{cache}");
+        emit!(out, "\tstr w22, [x0]");
+        emit!(out, "\tstr xzr, [x0, #8]");
+        emit!(out, "\tmov w1, w22");
+        emit!(out, "\tbl recomp_a64_find");
+        emit!(out, "\tb {flushed}");
+        emit!(out, "{known}:");
+        local(out);
+        emit!(out, "\tcbz x15, {c}");
+        let mut cold = w.cold.borrow_mut();
+        // empty, an odd address no jump here goes to
+        emit!(cold, "\t.pushsection .data");
+        emit!(cold, "\t.p2align 3");
+        emit!(cold, "{cache}:");
+        emit!(cold, "\t.word 1, 0");
+        emit!(cold, "\t.quad 0");
+        emit!(cold, "\t.popsection");
+        emit!(cold, "{over}:");
+        emit!(cold, "\tsub w28, w28, #1");
+        emit!(cold, "\tpn_flush");
+        emit!(cold, "\tstr w22, [x19, #{R15}]");
+        emit!(cold, "\tmov w16, #{EXIT_UNWIND}");
+        emit!(cold, "\tstr w16, [x19, #{EXIT}]");
+        emit!(cold, "\tb pn_leave_sub");
     }
-    emit!(out, "\tmrs x23, nzcv");
-    emit!(out, "\tbl {}", w.stub(4));
-    emit!(out, "\tmsr nzcv, x23");
-    emit!(out, "\tcbz x15, {c}");
+    emit!(out, "{found}:");
     emit!(out, "\tbr x15");
     emit!(out, "{c}:");
     emit!(out, "\tpn_flush");
+    emit!(out, "{flushed}:");
     emit!(out, "\tand w16, w22, #1");
     emit!(out, "\tstrb w16, [x19, #{THUMB}]");
     emit!(out, "\ttst w22, #1");
@@ -500,7 +560,7 @@ fn call(out: &mut String, w: &Writer, link: u32, target: u32, thumb: bool) -> Op
         returned(&mut cold, w, link);
         emit!(cold, "\tb {done}");
         emit!(cold, "{other}:");
-        jump_to(&mut cold, w);
+        jump_to(&mut cold, w, false);
         w.cold.borrow_mut().push_str(&cold);
         emit!(out, "{done}:");
         w.fill(out);
@@ -619,6 +679,7 @@ fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
             0b0000 if op & (1 << 22) == 0 && op & (1 << 21) == 0 => mrs(out, op),
             0b0001 if (op >> 21) & 3 == 0b11 => clz(out, op),
             0b0001 | 0b0011 => branch_exchange(out, w, a, op),
+            0b1000 | 0b1010 | 0b1100 | 0b1110 => halfword_multiply(out, op),
             _ => None,
         },
         0b000 => data_processing(out, w, a, op),
@@ -629,6 +690,9 @@ fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
         0b011 if op & 0x10 == 0 => single_transfer(out, w, a, op),
         0b011 if (op >> 23) & 3 == 0b01 => pack_extend_reverse(out, op),
         0b011 if (op >> 23) & 3 == 0b00 => parallel(out, op),
+        // the dual multiplies and usad8 are the C's: their rm sits where
+        // vfp's coprocessor number does
+        0b011 => None,
         0b100 => block_transfer(out, w, a, op),
         0b101 => {
             let target = (a + 8).wrapping_add(sign_extend_24(op & 0x00FF_FFFF) << 2);
@@ -760,6 +824,27 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
     let signed = op1 & 4 == 0;
     let (saturating, halving) = (op1 & 3 == 2, op1 & 3 == 3);
     let plain = !saturating && !halving;
+    // the saturating and halving forms set no ge: all the lanes in one NEON
+    // instruction, a video decoder's every pixel
+    if !plain && !matches!(op2, 1 | 2) {
+        let subtract = matches!(op2, 3 | 7);
+        let name = match (signed, saturating, subtract) {
+            (true, true, false) => "sqadd",
+            (true, true, true) => "sqsub",
+            (true, false, false) => "shadd",
+            (true, false, true) => "shsub",
+            (false, true, false) => "uqadd",
+            (false, true, true) => "uqsub",
+            (false, false, false) => "uhadd",
+            (false, false, true) => "uhsub",
+        };
+        let lanes = if op2 <= 3 { "4h" } else { "8b" };
+        emit!(out, "\tfmov s16, w{rn}");
+        emit!(out, "\tfmov s17, w{rm}");
+        emit!(out, "\t{name} v16.{lanes}, v16.{lanes}, v17.{lanes}");
+        emit!(out, "\tfmov w{rd}, s16");
+        return Some(true);
+    }
     // each lane: where in n, where in m, its width and whether it subtracts
     let lanes: Vec<(u32, u32, u32, bool)> = if op2 <= 3 {
         let cross = op2 == 1 || op2 == 2;
@@ -1218,7 +1303,7 @@ fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     if rm == 14 {
         return_to(out, w);
     } else {
-        jump_to(out, w);
+        jump_to(out, w, true);
     }
     Some(false)
 }
@@ -1269,7 +1354,7 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     returned(&mut cold, w, next);
     emit!(cold, "\tb {done}");
     emit!(cold, "{other}:");
-    jump_to(&mut cold, w);
+    jump_to(&mut cold, w, false);
     // the host's, the way in found for next time
     emit!(cold, "{slow}:");
     emit!(cold, "\tpn_flush");
@@ -1316,6 +1401,48 @@ fn clz(out: &mut String, op: u32) -> Option<bool> {
         return None;
     }
     emit!(out, "\tclz w{rd}, w{rm}");
+    Some(true)
+}
+
+/// smulxy, smulwy and smlalxy, those that leave q alone: a half of a
+/// register its bottom or top sixteen bits, sign extended.
+fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
+    let (rd, rn, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
+    let (x, y) = (op & (1 << 5) != 0, op & (1 << 6) != 0);
+    let kind = (op >> 21) & 3;
+    if [rd, rs, rm].contains(&15) || kind == 0b10 && (rn == 15 || rn == rd) {
+        return None;
+    }
+    let half = |out: &mut String, to: &str, from: u32, top: bool| {
+        if top {
+            emit!(out, "	asr {to}, w{from}, #16");
+        } else {
+            emit!(out, "	sxth {to}, w{from}");
+        }
+    };
+    match kind {
+        0b11 => {
+            half(out, "w16", rm, x);
+            half(out, "w17", rs, y);
+            emit!(out, "	mul w{rd}, w16, w17");
+        }
+        0b01 if x => {
+            half(out, "w17", rs, y);
+            emit!(out, "	smull x16, w{rm}, w17");
+            emit!(out, "	lsr x16, x16, #16");
+            emit!(out, "	mov w{rd}, w16");
+        }
+        0b10 => {
+            half(out, "w16", rm, x);
+            half(out, "w17", rs, y);
+            emit!(out, "	smull x16, w16, w17");
+            emit!(out, "	orr x17, x{rn}, x{rd}, lsl #32");
+            emit!(out, "	add x16, x16, x17");
+            emit!(out, "	mov w{rn}, w16");
+            emit!(out, "	lsr x{rd}, x16, #32");
+        }
+        _ => return None,
+    }
     Some(true)
 }
 
@@ -1800,7 +1927,7 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
             if pop {
                 return_to(out, w);
             } else {
-                jump_to(out, w);
+                jump_to(out, w, true);
             }
             return Some(false);
         }
@@ -1832,8 +1959,22 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     if (writeback && rn == 15) || (load && rd == 15) || (pair && (rd & 1 != 0 || rd == 14)) {
         return None;
     }
+    let immediate = ((op >> 4) & 0xF0) | (op & 0xF);
+    // ldrd and strd at an offset added to the base, no writeback, as copy
+    // loops have them: one ldp or stp from the base's host address
+    if pair && op & (1 << 22) != 0 && pre && !writeback && op & (1 << 23) != 0 && immediate.is_multiple_of(4) && immediate <= 252 {
+        let base = if rn == 15 {
+            guest(out, w, "w15", a + 8);
+            "w15".to_owned()
+        } else {
+            format!("w{rn}")
+        };
+        emit!(out, "	add x22, x20, {base}, uxtw");
+        emit!(out, "	{} w{rd}, w{}, [x22, #{immediate}]", if kind == 2 { "ldp" } else { "stp" }, rd + 1);
+        return Some(true);
+    }
     let offset = if op & (1 << 22) != 0 {
-        format!("#{}", ((op >> 4) & 0xF0) | (op & 0xF))
+        format!("#{immediate}")
     } else if op & 0xF == 15 {
         guest(out, w, "w16", a + 8);
         "w16".to_owned()
@@ -1879,17 +2020,21 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
             back(out);
         }
         (2, false) => {
-            emit!(out, "\tldr w16, [x20, {address}, uxtw]");
-            emit!(out, "\tadd w22, {address}, #4");
-            emit!(out, "\tldr w23, [x20, w22, uxtw]");
-            back(out);
-            emit!(out, "\tmov w{rd}, w16");
-            emit!(out, "\tmov w{}, w23", rd + 1);
+            emit!(out, "\tadd x22, x20, {address}, uxtw");
+            // the loaded words win over a writeback of either register
+            if writeback && (rn == rd || rn == rd + 1) {
+                emit!(out, "\tldp w16, w23, [x22]");
+                back(out);
+                emit!(out, "\tmov w{rd}, w16");
+                emit!(out, "\tmov w{}, w23", rd + 1);
+            } else {
+                emit!(out, "\tldp w{rd}, w{}, [x22]", rd + 1);
+                back(out);
+            }
         }
         _ => {
-            emit!(out, "\tstr w{rd}, [x20, {address}, uxtw]");
-            emit!(out, "\tadd w22, {address}, #4");
-            emit!(out, "\tstr w{}, [x20, w22, uxtw]", rd + 1);
+            emit!(out, "\tadd x22, x20, {address}, uxtw");
+            emit!(out, "\tstp w{rd}, w{}, [x22]", rd + 1);
             back(out);
         }
     }
@@ -1958,7 +2103,7 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
             if rn == 13 {
                 return_to(out, w);
             } else {
-                jump_to(out, w);
+                jump_to(out, w, false);
             }
             return Some(false);
         }
@@ -2447,7 +2592,13 @@ mod tests {
         let rn = if r.below(3) == 0 { 15 } else { r.below(11) };
         let cond = r.condition() << 28;
         let form = |op1: u32, op2: u32, middle: u32| cond | 0b011 << 25 | op1 << 20 | rn << 16 | rd | middle << 7 | op2 << 5 | 1 << 4 | rm;
-        match r.below(12) {
+        // rm r10 or r11 in the dual multiplies and usad8, where vfp's
+        // coprocessor number would be
+        let rm_ten = (10 + r.below(2)) << 1;
+        match r.below(15) {
+            12 => form([0b10000, 0b10100][r.below(2) as usize], r.below(4), rm_ten),
+            13 => form(0b10101, [0, 1, 6, 7][r.below(4) as usize], rm_ten),
+            14 => form(0b11000, 0, rm_ten),
             0..=2 => {
                 let op1 = [0b01010, 0b01011, 0b01110, 0b01111][r.below(4) as usize];
                 form(op1, 0b011, r.below(4) << 3)
@@ -2642,7 +2793,10 @@ mod tests {
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
-        let root = std::env::temp_dir().join(format!("a64-fixed-{}-{seed}", std::process::id()));
+        // tests at once with the same seed each a folder of their own
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let run_number = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("a64-fixed-{}-{seed}-{run_number}", std::process::id()));
         let hybrid = generate_with(&units, &[], true);
         assert!(hybrid.iter().any(|(name, text)| name.ends_with(".S") && text.contains("a_00100000:")), "the program isn't translated");
         let expected = run(&root.join("c"), &generate_with(&units, &[], false), 60, BASE);
@@ -2651,6 +2805,25 @@ mod tests {
         if std::env::var_os("A64_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// the dual multiplies and usad8 with rm r10 or r11, where vfp would
+    /// read its coprocessor number, in a block of their own between two the
+    /// translator takes
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
+    fn dual_multiplies_with_rm_r10_or_r11_are_not_taken_for_vfp() {
+        if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
+            return;
+        }
+        alike(7, &[
+            // mov r3, #1; mov r4, #2; mov r5, #3; mov r6, #4; mov r10, #5; mov r11, #7; b next
+            0xE3A0_3001, 0xE3A0_4002, 0xE3A0_5003, 0xE3A0_6004, 0xE3A0_A005, 0xE3A0_B007, 0xEAFF_FFFF,
+            // smmul r0, r1, r10; smlad r0, r1, r10, r2; usad8 r0, r1, r11; b next
+            0xE750_FA11, 0xE700_2A11, 0xE780_FB11, 0xEAFF_FFFF,
+            // add r7, r3, r4; bx lr
+            0xE083_7004, 0xE12F_FF1E,
+        ]);
     }
 
     /// every shift by a register through the amounts where they change how
@@ -2669,6 +2842,87 @@ mod tests {
                 words.extend([0xE1B0_2110 | kind << 5, 0xE10F_4000, 0xE083_5110 | kind << 5]);
                 // str r2, [r12], 4; str r4, [r12], 4; str r5, [r12], 4
                 words.extend([0xE48C_2004, 0xE48C_4004, 0xE48C_5004]);
+            }
+        }
+        words.push(0xE12F_FF1E);
+        alike(0, &words);
+    }
+
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
+    fn tail_jumps_through_a_register_run_as_the_c_does() {
+        if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
+            return;
+        }
+        // main calls jumper with r3 at one function or another, which adds
+        // one and jumps through r3, and local, which jumps through r3 to a
+        // label of its own; b and c add and return, called straight once
+        // so the analysis knows them
+        enum Word {
+            Plain(u32),
+            Call(&'static str),
+            Address(&'static str),
+        }
+        use Word::*;
+        let mut main = vec![Plain(0xE92D_4010), Plain(0xE3A0_0000), Call("b"), Call("c")];
+        for target in ["b", "c", "local", "b", "b", "c", "local", "c", "b", "c"] {
+            if target == "local" {
+                main.push(Call("local"));
+            } else {
+                main.extend([Address(target), Call("jumper")]);
+            }
+            main.push(Plain(0xE48C_0004));
+        }
+        main.push(Plain(0xE8BD_8010));
+        let functions: [(&str, Vec<Word>); 5] = [
+            ("main", main),
+            ("jumper", vec![Plain(0xE280_0001), Plain(0xE12F_FF13)]),
+            ("b", vec![Plain(0xE280_000A), Plain(0xE12F_FF1E)]),
+            ("c", vec![Plain(0xE280_0064), Plain(0xE12F_FF1E)]),
+            // add r3, pc, #4; bx r3; add r0, r0, #7, skipped; add r0, r0, #3; bx lr
+            ("local", vec![Plain(0xE28F_3004), Plain(0xE12F_FF13), Plain(0xE280_0007), Plain(0xE280_0003), Plain(0xE12F_FF1E)]),
+        ];
+        let mut at = BTreeMap::new();
+        let mut next = 0u32;
+        for (name, body) in &functions {
+            at.insert(*name, next);
+            next += body.len() as u32;
+        }
+        let mut words = Vec::new();
+        for (_, body) in &functions {
+            for word in body {
+                let here = words.len() as u32;
+                words.push(match word {
+                    Plain(op) => *op,
+                    Call(name) => 0xEB00_0000 | (at[name].wrapping_sub(here + 2) & 0x00FF_FFFF),
+                    // add r3, pc, #bytes
+                    Address(name) => {
+                        let bytes = (at[name] - here - 2) * 4;
+                        assert!(bytes < 256);
+                        0xE28F_3000 | bytes
+                    }
+                });
+            }
+        }
+        alike(0, &words);
+    }
+
+    #[test]
+    #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
+    fn halfword_multiplies_run_as_the_c_does() {
+        if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
+            return;
+        }
+        // a register set a byte at a time, mov then three orrs
+        let load = |rd: u32, value: u32| (0..4u32).map(move |k| (if k == 0 { 0xE3A0_0000 } else { 0xE380_0000 | rd << 16 }) | rd << 12 | ((16 - 4 * k) % 16) << 8 | (value >> (8 * k)) & 0xFF);
+        let mut words = Vec::new();
+        for (a, b, lo, hi) in [(0x7FFF_8000u32, 0x8000_7FFFu32, 0xFFFF_FFF0u32, 0x7FFF_FFFFu32), (0xFFFF_FFFF, 0x0001_0001, 0, 0), (0x1234_5678, 0x9ABC_DEF0, 0x8000_0000, 0xFFFF_FFFF), (0, 0x8000_8000, 5, 1)] {
+            for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                words.extend(load(0, a).chain(load(1, b)).chain(load(2, lo)).chain(load(3, hi)));
+                // smulxy r4, r0, r1; smulwy r5, r0, r1; smlalxy r2, r3, r0, r1
+                words.extend([0xE164_0180 | y << 6 | x << 5, 0xE125_01A0 | y << 6, 0xE143_2180 | y << 6 | x << 5]);
+                // str r4, r5, r2 and r3 at r12, 4 apiece
+                words.extend([0xE48C_4004, 0xE48C_5004, 0xE48C_2004, 0xE48C_3004]);
             }
         }
         words.push(0xE12F_FF1E);

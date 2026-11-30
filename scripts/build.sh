@@ -1,15 +1,17 @@
 #!/bin/bash
-# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--wait] [--32bit]
+# build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--game-only] [--wait] [--32bit]
 #
 # Builds Pocket Native and games for the handheld from your own ROMs,
 # .3ds/.cci or .cia files, compressed (.zcci/.zcia) or not, with your
-# console's aes_keys.txt where they are encrypted, inside a container
-# (podman or docker). With no ROM it asks for them, --precache (or
+# console's aes_keys.txt where they are encrypted, on this PC with a kit
+# that carries its programs, else inside a container (podman or docker). With no ROM it asks for them, --precache (or
 # PN_PRECACHE=1) lists the shaders the games' models need for the handheld
-# to build when a game first starts, --wait waits for Enter at the end, and
-# --32bit builds each game's code for a 32-bit Android device instead, for
-# the 32-bit app to play. Leaves "Pocket Native" in the output directory,
-# build/ by default, to copy into roms/ports on the card.
+# to build when a game first starts, --game-only (or PN_GAME_ONLY=1) leaves
+# Pocket Native itself out, for a card or the Android app that has it
+# already, --wait waits for Enter at the end, and --32bit builds each game's
+# code for a 32-bit Android device instead, for the 32-bit app to play.
+# Leaves "Pocket Native" in the output directory, build/ by default, to copy
+# into roms/ports on the card.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,9 +21,10 @@ while [ $# -gt 0 ]; do
         --keys) keys="$(realpath "$2")"; shift 2 ;;
         --out) out="$(realpath -m "$2")"; shift 2 ;;
         --precache) export PN_PRECACHE=1; shift ;;
+        --game-only) export PN_GAME_ONLY=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
         --32bit) bits=32; shift ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) roms+=("$(realpath -m "$1")"); shift ;;
     esac
 done
@@ -41,43 +44,88 @@ if [ ${#roms[@]} -eq 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     [ ${#roms[@]} -eq 0 ] && { echo "no game picked"; exit 2; }
 fi
 if [ ${#roms[@]} -eq 0 ]; then
-    echo "usage: scripts/build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--32bit]"
+    echo "usage: scripts/build.sh <rom>... [--keys aes_keys.txt] [--out dir] [--precache] [--game-only] [--32bit]"
     exit 2
 fi
 for rom in "${roms[@]}"; do
     [ -f "$rom" ] || { echo "no such file: $rom"; exit 2; }
 done
-engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
-image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
-if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
-    echo "== making the build container, once"
-    "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
+# a kit that carries its programs builds on this PC, with zig as its C
+# compiler, downloaded on the first build; what doesn't build there, or
+# every game in a kit without them, builds in a container
+native=""
+if [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
+    case "$(uname -m)" in
+        x86_64) native=x86_64 zig_sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
+        aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+    esac
+fi
+fetch_zig() {
+    echo "== downloading the C compiler, zig 0.13.0, once"
+    local archive="$repo/toolchain/$zig_name.tar.xz"
+    mkdir -p "$repo/toolchain" || return 1
+    curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive" && echo "$zig_sum  $archive" | sha256sum -c --quiet - ||
+        { rm -f "$archive"; echo "the download isn't the compiler it should be"; return 1; }
+    rm -rf "$repo/toolchain/.part" && mkdir "$repo/toolchain/.part" && tar -xJf "$archive" -C "$repo/toolchain/.part" &&
+        mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/" || return 1
+    rm -rf "$archive" "$repo/toolchain/.part"
+}
+if [ -n "$native" ]; then
+    zig_name="zig-linux-$native-0.13.0"
+    zig="$repo/toolchain/$zig_name/zig"
+    [ -x "$zig" ] || fetch_zig || native=""
 fi
 
+# a game takes the keys given, else the aes_keys.txt beside it or in the
+# kit, for an encrypted one, and a .cia else the one picked when asked
+keys_for() {
+    rom_keys="$keys"
+    [ -n "$rom_keys" ] && return
+    for near in "$(dirname "$1")/aes_keys.txt" "$repo/aes_keys.txt"; do
+        [ -f "$near" ] && { rom_keys="$near"; return; }
+    done
+    if [[ "${1,,}" == *.cia || "${1,,}" == *.zcia ]] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
+        rom_keys="$keys"
+    fi
+}
+
 mkdir -p "$out/.work"
-user=(--user "$(id -u):$(id -g)")
-[ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
+engine=$(command -v podman || command -v docker || true)
 failed=()
+if [ -n "$native" ]; then
+    for rom in "${roms[@]}"; do
+        keys_for "$rom"
+        RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
+            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
+    done
+    roms=()
+    if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
+        echo "== building in a container instead: ${failed[*]}"
+        roms=("${failed[@]}") failed=()
+    fi
+elif [ -z "$engine" ]; then
+    echo "the build needs podman or docker"
+    exit 1
+fi
+if [ ${#roms[@]} -gt 0 ]; then
+    image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
+    if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
+        echo "== making the build container, once"
+        "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
+    fi
+    user=(--user "$(id -u):$(id -g)")
+    [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
+fi
 for rom in "${roms[@]}"; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
     args=("/rom/$(basename "$rom")")
-    # a game takes the keys given, else the aes_keys.txt beside it or in the
-    # kit, for an encrypted one, and a .cia else the one picked when asked
-    rom_keys="$keys"
-    if [ -z "$rom_keys" ]; then
-        for near in "$(dirname "$rom")/aes_keys.txt" "$repo/aes_keys.txt"; do
-            [ -f "$near" ] && { rom_keys="$near"; break; }
-        done
-        if [ -z "$rom_keys" ] && [[ "${rom,,}" == *.cia || "${rom,,}" == *.zcia ]] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-            keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
-            rom_keys="$keys"
-        fi
-    fi
+    keys_for "$rom"
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
     fi
-    "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e BITS="$bits" -e PN_PRECACHE="${PN_PRECACHE:-}" \
+    "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e BITS="$bits" -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" \
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true

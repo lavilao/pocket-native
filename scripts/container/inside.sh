@@ -66,7 +66,7 @@ fi
 
 echo "== building the recompiler"
 cargo build --release --locked -p recomp3ds --bin 3dsrecomp
-if [ -n "$handheld" ]; then
+if [ -n "$handheld" ] && [ -z "${PN_GAME_ONLY:-}" ]; then
     cargo build --release --locked --target aarch64-unknown-linux-gnu -p pocket-native
 fi
 
@@ -129,9 +129,12 @@ echo "== putting Pocket Native together"
 top="/out/Pocket Native"
 pn="$top/pocket-native"
 mkdir -p "$pn/games/$id/sysdata"
-if [ -n "$handheld" ]; then
+# Pocket Native itself, unless only the game is wanted, for a card or the
+# Android app that has it already
+if [ -n "$handheld" ] && [ -z "${PN_GAME_ONLY:-}" ]; then
     aarch64-linux-gnu-strip -o "$pn/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
     cp scripts/device/run.sh scripts/device/power.sh scripts/device/3ds.sh "$pn/"
+    chmod +x "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
 fi
 rm -rf "$pn/titles" && cp -r titles "$pn/titles"
 cp LICENSE CREDITS.md assets/fonts/OFL.txt "$pn/"
@@ -160,7 +163,19 @@ for sysdata in "$pn"/games/*/sysdata; do
         cp /work/mii_placeholder.dat "$sysdata/CFL_Res.placeholder.dat"
     fi
 done
-cp "$game" "$pn/games/$id/game.3ds"
+# the card's padding left off, the image ending with its last partition, so
+# a 4 GB card fits a FAT32 card
+size=$(stat -c %s "$game")
+if [ "$(dd if="$game" bs=4 skip=64 count=1 2>/dev/null)" = NCSD ]; then
+    unit=$(( 0x200 << $(od -An -tu1 -j$((0x18E)) -N1 "$game") ))
+    end=0
+    for i in 0 1 2 3 4 5 6 7; do
+        read -r offset length < <(od -An -tu4 -j$((0x120 + 8 * i)) -N8 "$game")
+        (( offset + length > end )) && end=$(( offset + length ))
+    done
+    (( end > 0 && end * unit < size )) && size=$(( end * unit ))
+fi
+head -c "$size" "$game" > "$pn/games/$id/game.3ds"
 rm -rf "${pn:?}/games/${id:?}/vertex"
 [ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
 [ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"

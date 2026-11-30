@@ -38,8 +38,19 @@ pub fn in_place(number: u32) -> bool {
     matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
 }
 
-/// runs one supervisor call.
+/// runs one supervisor call, the other cores told when it changed a thread.
 pub fn dispatch(system: &mut System, number: u32) {
+    if !crate::dual::any_active() {
+        return run(system, number);
+    }
+    let (changes, event) = (system.kernel.threads.changes, system.kernel.next_event());
+    run(system, number);
+    if system.kernel.threads.changes != changes || system.kernel.reschedule_pending || system.kernel.next_event() != event {
+        crate::dual::touched();
+    }
+}
+
+fn run(system: &mut System, number: u32) {
     if log::log_enabled!(log::Level::Trace) {
         let thread = system
             .kernel
@@ -64,7 +75,7 @@ pub fn dispatch(system: &mut System, number: u32) {
         0x0A => sleep_thread(system),
         0x0B => get_thread_priority(system),
         0x0C => set_thread_priority(system),
-        0x11 => system.cpu.regs[0] = 0, // GetCurrentProcessorNumber
+        0x11 => system.cpu.regs[0] = system.kernel.core as u32, // GetCurrentProcessorNumber
         0x13 => create_mutex(system),
         0x14 => release_mutex(system),
         0x15 => create_semaphore(system),
@@ -424,7 +435,7 @@ fn exit_thread(system: &mut System) {
 
 fn exit_process(system: &mut System) {
     log::info!("guest called svcExitProcess");
-    for thread in &mut system.kernel.threads {
+    for thread in system.kernel.threads.iter_mut() {
         thread.status = ThreadStatus::Dead;
     }
     system.kernel.current_thread = None;
@@ -544,8 +555,11 @@ fn release_mutex(system: &mut System) {
         mutex.lock_count = mutex.lock_count.saturating_sub(1);
         if mutex.lock_count == 0 {
             mutex.owner = None;
-            system.kernel.reschedule_pending = true;
-            system.kernel.priorities_stale = true;
+            // nobody waiting, nobody to wake or to have lent a priority
+            if system.kernel.waited_on(object, current) {
+                system.kernel.reschedule_pending = true;
+                system.kernel.priorities_stale = true;
+            }
         }
         system.cpu.regs[0] = 0;
     } else {
@@ -659,6 +673,7 @@ fn set_timer(system: &mut System) {
     };
     if let Some(KObject::Timer(timer)) = system.kernel.objects.get_mut(object) {
         timer.fire_at = Some(now.saturating_add(nanos_to_ticks(initial)));
+        system.kernel.timer_changes += 1;
         timer.interval = nanos_to_ticks(interval);
         timer.signaled = false;
         system.cpu.regs[0] = 0;
@@ -673,6 +688,7 @@ fn cancel_timer(system: &mut System) {
     if let Some(object) = system.kernel.resolve(handle) {
         if let Some(KObject::Timer(timer)) = system.kernel.objects.get_mut(object) {
             timer.fire_at = None;
+            system.kernel.timer_changes += 1;
         }
     }
     system.cpu.regs[0] = 0;
@@ -1003,7 +1019,7 @@ pub(crate) const REQUEST_TICKS: u64 = nanos_to_ticks(39_000);
 // ---------------------------------------------------------------------------
 
 fn get_system_tick(system: &mut System) {
-    let tick = system.cpu.cycles;
+    let tick = system.cpu.cycles.max(system.kernel.clock_floor);
     system.cpu.regs[0] = tick as u32;
     system.cpu.regs[1] = (tick >> 32) as u32;
     // the call itself takes this long on the console, two in a row read
@@ -1212,6 +1228,17 @@ mod tests {
         };
         let first = read();
         assert_eq!(read() - first, SYSTEM_TICK_COST);
+    }
+
+    /// the second core catching up behind the first reads the first's
+    /// time, never one before what the first already read.
+    #[test]
+    fn the_second_core_never_reads_the_clock_behind_the_first() {
+        let mut system = System::new(crate::Config::default());
+        system.cpu.cycles = 1000;
+        system.kernel.clock_floor = 5000;
+        dispatch(&mut system, 0x28);
+        assert_eq!(system.cpu.regs[0] as u64 | (system.cpu.regs[1] as u64) << 32, 5000);
     }
 
     /// memory comes back zeroed after it was freed, and freeing the second

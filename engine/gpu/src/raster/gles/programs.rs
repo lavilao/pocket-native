@@ -49,6 +49,14 @@ pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// the programs loaded as the driver saved them rather than built, for the
+/// start's screen to say it's loading them, not building.
+pub fn loaded_programs() -> usize {
+    LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// the programs the start handed out: the game's list, the vertex list's
 /// and the stand-ins.
 pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -365,15 +373,28 @@ pub unsafe fn note_compiler_crash(log: libc::c_int, pc: u64) {
     }
 }
 
+/// the GPU and its driver as GL names them, set when drawing starts.
+pub(super) static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// how many threads compile programs, ZAKURO_COMPILERS, 1 to 4: more build
 /// a first run's programs sooner on a driver that takes them at once, which
-/// not all do, the RX6H's Mali crashing with two. Three on Android, where
-/// the RG DS's Mali-G52 built its stand-ins in 15 s rather than 36 with
-/// them, one elsewhere.
+/// not all do. One with the older Malis on Linux, the RX6H's having crashed
+/// with two, and on four cores; more with more cores, and at least three on
+/// Android, where the RG DS's Mali-G52 built its stand-ins in 15 s rather
+/// than 36 with them.
 pub(super) fn compilers() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
-        let default = if cfg!(target_os = "android") { 3 } else { 1 };
+        let renderer = RENDERER.get().map_or("", String::as_str);
+        let bifrost = ["Mali-G31", "Mali-G51", "Mali-G52", "Mali-G57", "Mali-G71", "Mali-G72", "Mali-G76"].iter().any(|mali| renderer.contains(mali));
+        // a thread for every two cores past the two the game and drawing keep
+        // busy
+        let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get()).saturating_sub(2) / 2;
+        let default = match () {
+            _ if cfg!(target_os = "android") => spare.clamp(3, 4),
+            _ if bifrost => 1,
+            _ => spare.clamp(1, 4),
+        };
         let count = std::env::var("ZAKURO_COMPILERS").ok().and_then(|value| value.parse().ok()).unwrap_or(default).clamp(1, 4);
         if count > 1 {
             log::info!("{count} threads compiling programs, at once (ZAKURO_COMPILERS)");
@@ -502,6 +523,9 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !loaded {
             let (shader, kept) = match compiled_shader(stage, source) {
                 Some(shader) => (shader, true),
@@ -778,6 +802,9 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let waited = started.elapsed();
         if !loaded {
             let mut stages = [std::time::Duration::ZERO; 3];

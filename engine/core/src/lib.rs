@@ -2,6 +2,7 @@
 //! the loop that drives them.
 
 pub mod cro;
+pub mod dual;
 pub mod hints;
 pub mod kernel;
 pub mod loader;
@@ -117,7 +118,7 @@ pub enum FrameOutcome {
 pub type Screen = (std::sync::Arc<Vec<u8>>, u32, u32);
 
 pub struct System {
-    pub cpu: Cpu,
+    pub cpu: Box<Cpu>,
     pub memory: Memory,
     pub kernel: Kernel,
     pub services: ServiceState,
@@ -174,13 +175,18 @@ pub struct System {
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
     next_preempt: u64,
+    /// how far the second core has run: it catches up to the first a
+    /// window at a time, in the share of it the title gave it.
+    core1_cycles: u64,
+    /// how far the first core handed the third its time.
+    core2_cycles: u64,
 
     /// sampling profiler, counts how often each thread was found at each PC.
     pub profile: Option<BTreeMap<(String, u32), u64>>,
 
     /// code recompiled ahead of time, which runs instead of the interpreter
     /// wherever it has something.
-    pub recompiled: Option<recompiled::Library>,
+    pub recompiled: Option<std::sync::Arc<recompiled::Library>>,
     /// where the title ran in the interpreter despite the library.
     pub hints: Option<hints::Hints>,
     gpu_queue: Option<GpuQueue>,
@@ -201,6 +207,10 @@ pub const AUDIO_SAMPLE_RATE: f64 = kernel::thread::CPU_CLOCK_HZ as f64 / 8192.0;
 
 /// how often the scheduler is forced to run even if no thread yields.
 pub const PREEMPT_INTERVAL: u64 = 8192;
+/// how far the first core gets ahead before the second catches up, and the
+/// share of its time the second gets when a title never says.
+pub(crate) const CORE1_WINDOW: u64 = 4 * PREEMPT_INTERVAL;
+const CORE1_SHARE: u64 = 25;
 
 /// how many instruction addresses are kept for fault reports.
 const HISTORY_LENGTH: usize = 64;
@@ -228,7 +238,7 @@ impl System {
             services.fs.user_dir = dir.join("user");
         }
         System {
-            cpu: Cpu::new(),
+            cpu: Box::new(Cpu::new()),
             memory: Memory::new(config.new3ds, app_bytes).with_linear_base(linear_heap_base(config.new3ds)),
             kernel: Kernel::new(0, memory::MemoryRegion::Application, linear_heap_base(config.new3ds)),
             services,
@@ -260,6 +270,8 @@ impl System {
             next_frame_boundary: CYCLES_PER_FRAME,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
+            core1_cycles: 0,
+            core2_cycles: 0,
             profile: None,
             recompiled: None,
             hints: None,
@@ -301,6 +313,7 @@ impl System {
 
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
+        let _host = recompiled::HostFloatMode::keep();
         // HID samples its inputs on its own, whether or not anyone pressed
         // anything
         let input = self.services.hid.input;
@@ -318,6 +331,13 @@ impl System {
         }
         self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
         self.end_frame();
+        // the third core done with the frame too, the system the program's
+        // until the next
+        for core in [1, 2] {
+            if dual::active(core) {
+                dual::wait_for(self, core, dual::FRAME_END);
+            }
+        }
         FrameOutcome::Completed
     }
 
@@ -345,10 +365,51 @@ impl System {
         if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
             self.reschedule();
         }
+        // the second core's threads run beside the first's, as on the
+        // console: caught up a window at a time, and at once when the first
+        // core has nothing to run
+        if self.kernel.core == 0 && dual::any_active() {
+            dual::first_step(self);
+        }
+        if self.kernel.core == 0 && self.kernel.core1_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) {
+            if dual::active(1) {
+                self.core1_cycles = self.cpu.cycles;
+                self.hand_window(1);
+            } else {
+                self.run_core1();
+            }
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+        }
+        // a New 3DS title's third core likewise, the whole of its time the
+        // title's
+        if self.kernel.core == 0 && dual::active(2) && self.kernel.core2_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) {
+            self.core2_cycles = self.cpu.cycles;
+            self.hand_window(2);
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+        }
+        if self.kernel.core == 0 && dual::any_active() {
+            for core in [1, 2] {
+                if dual::active(core) {
+                    dual::wait_for(self, core, dual::AHEAD);
+                }
+            }
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+        }
 
-        if self.kernel.current_thread.is_none() && self.gpu_busy() {
+        if self.kernel.core == 0 && self.kernel.current_thread.is_none() && self.gpu_busy() {
             if !self.realtime_gpu {
                 let start = std::time::Instant::now();
+                if dual::any_active() {
+                    dual::release(self);
+                    self.wait_gpu_idle();
+                    dual::acquire(self);
+                }
                 self.wait_gpu();
                 GPU_IDLE_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
                 self.kernel.reschedule_pending = true;
@@ -362,6 +423,12 @@ impl System {
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
             let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            // the second core working on, the first idles a window at a
+            // time, the second catching up after each, rather than past what
+            // the first waits on from it
+            if self.kernel.core == 0 && (self.kernel.core1_ready() || dual::active(2) && self.kernel.core2_ready()) {
+                limit = limit.min(self.cpu.cycles + CORE1_WINDOW);
+            }
             // an audio thread waits on the DSP's interrupt, which only fires
             // at an audio frame boundary, skipping past one would lose it.
             if self.services.dsp.running {
@@ -374,7 +441,11 @@ impl System {
             self.kernel.reschedule_pending = true;
             return StepOutcome::Ran;
         }
+        self.execute(deadline)
+    }
 
+    /// runs the current thread on from where it is, a step's worth.
+    fn execute(&mut self, deadline: Option<u64>) -> StepOutcome {
         // a thread whose entry point returned branches to this address.
         if self.cpu.regs[15] == THREAD_EXIT_MAGIC {
             if let Some(id) = self.kernel.current_thread {
@@ -510,7 +581,7 @@ impl System {
         };
         // the library stays out of the system while its code runs, so that
         // an svc the code runs in place has the system to itself
-        let library = self.recompiled.take()?;
+        let library = self.recompiled.clone()?;
         let (mut ran, mut stop, mut event) = library.run(self, budget, deadline, event);
         let declined = matches!(stop, recompiled::Stop::Declined) || ran == 0 && matches!(stop, recompiled::Stop::Left);
         if !exact_events() && declined {
@@ -523,7 +594,6 @@ impl System {
                 ran += more;
             }
         }
-        self.recompiled = Some(library);
         self.recompiled_instructions += ran;
         let why = match stop {
             recompiled::Stop::Svc(_) => "an svc",
@@ -552,9 +622,13 @@ impl System {
     /// first.
     fn recompiled_budget(&mut self, deadline: Option<u64>) -> Option<(u64, Option<u64>)> {
         let mut limit = self.next_frame_boundary.min(self.next_audio_frame);
+        let (event, others, core1, core2) = self.kernel.outlook();
+        debug_assert_eq!(
+            (event, others, core1, core2 && dual::active(2)),
+            (self.kernel.next_event(), self.kernel.others_ready(), self.kernel.core1_ready(), dual::active(2) && self.kernel.core2_ready())
+        );
         // a thread or a timer due wants the scheduler at its tick, a run
         // that reached it has it look first
-        let event = self.kernel.next_event();
         if let Some(tick) = event {
             if tick <= self.cpu.cycles {
                 self.kernel.reschedule_pending = true;
@@ -565,7 +639,7 @@ impl System {
         // a stop for the scheduler unwinds every guest call the code is in,
         // which the host then enters again one at a time. it only changes
         // anything when another thread can run
-        if self.kernel.others_ready() {
+        if others || self.kernel.core == 0 && (core1 || dual::active(2) && core2) {
             limit = limit.min(self.next_preempt);
         }
         if let Some(deadline) = deadline {
@@ -621,14 +695,95 @@ impl System {
         self.recompiled_budget(deadline)
     }
 
+    /// runs the second core's threads from where it was up to the first
+    /// core's time, for the share of it the title gave the second core, the
+    /// rest of the window that core idle.
+    fn run_core1(&mut self) {
+        let now = self.cpu.cycles;
+        let share = match self.services.apt.cpu_time_limit {
+            share @ 1..=100 => share as u64,
+            _ => CORE1_SHARE,
+        };
+        let end = self.core1_cycles + now.saturating_sub(self.core1_cycles) * share / 100;
+        self.kernel.switch_core(&mut self.cpu, 1);
+        self.cpu.cycles = self.core1_cycles;
+        self.kernel.clock_floor = now;
+        while self.cpu.cycles < end && !self.exited && !self.broke {
+            self.step(Some(end));
+            if self.kernel.current_thread.is_none() && !self.kernel.core1_ready() {
+                break;
+            }
+        }
+        self.kernel.clock_floor = 0;
+        self.kernel.switch_core(&mut self.cpu, 0);
+        (self.core1_cycles, self.cpu.cycles) = (now, now);
+    }
+
+    /// with core on a thread of its own, hands it the first core's time up
+    /// to now while the first runs on, or runs that window itself once the
+    /// core is done with the others when it has nothing of its own to run.
+    fn hand_window(&mut self, core: u8) {
+        let now = self.cpu.cycles;
+        if self.kernel.current_thread.is_none() {
+            dual::wait_for(self, core, dual::NOTHING_TO_RUN);
+            dual::run_as(self, core, |system| system.core_window(core, now));
+        } else {
+            dual::request(core, now);
+        }
+    }
+
+    /// a core's threads run from where it got to up to the first core's
+    /// time now, on its thread or the first's: the second core for the
+    /// share of it the title gave it, as run_core1 does, a New 3DS's third
+    /// core the whole of it.
+    pub(crate) fn core_window(&mut self, core: u8, now: u64) {
+        let base = dual::base(core);
+        let share = match self.services.apt.cpu_time_limit {
+            _ if core == 2 => 100,
+            share @ 1..=100 => share as u64,
+            _ => CORE1_SHARE,
+        };
+        let end = base + now.saturating_sub(base) * share / 100;
+        let ready = |kernel: &kernel::Kernel| if core == 2 { kernel.core2_ready() } else { kernel.core1_ready() };
+        self.cpu.cycles = base;
+        self.kernel.clock_floor = now;
+        self.kernel.reschedule_pending = true;
+        while self.cpu.cycles < end && !self.exited && !self.broke {
+            if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
+                self.reschedule();
+            }
+            if self.kernel.current_thread.is_none() {
+                // idle up to the next thing a thread waits for, as a step does
+                match self.kernel.next_event() {
+                    Some(tick) if tick > self.cpu.cycles => self.cpu.cycles = tick.min(end),
+                    _ => self.cpu.cycles = end,
+                }
+                self.kernel.reschedule_pending = true;
+            } else {
+                self.execute(Some(end));
+            }
+            if self.kernel.current_thread.is_none() && !ready(&self.kernel) {
+                break;
+            }
+        }
+        dual::caught_up(core, now, self.cpu.cycles.saturating_sub(base));
+        self.kernel.clock_floor = 0;
+        self.cpu.cycles = now;
+    }
+
     /// the scheduling pass a step makes first when it is due.
     fn reschedule(&mut self) {
+        let changes = dual::any_active().then(|| self.kernel.changes());
         self.kernel.reschedule_pending = false;
         let tick = self.cpu.cycles;
         self.kernel.schedule(&mut self.cpu, tick);
         // a thread released here that keeps the core gets its result
         // too, before it runs on, not over whatever it does next
         self.apply_wait_result();
+        // a timeout or timer it fired may have readied another core's thread
+        if changes.is_some_and(|changes| changes != self.kernel.changes()) {
+            dual::touched();
+        }
     }
 
     /// notes where a step runs the guest from, for fault reports and the
@@ -734,7 +889,17 @@ impl System {
 
     /// everything that happens between frames, vertical blank, input, clock.
     fn end_frame(&mut self) {
+        dual::touched();
         self.frames += 1;
+        if dual::any_active() && self.frames.is_multiple_of(600) {
+            dual::report();
+        }
+        // a core gets a thread of its own once the title has one there
+        for core in [1, 2] {
+            if dual::enabled(core) && !dual::active(core) && self.kernel.core_used(core as i32) {
+                dual::start(self, core);
+            }
+        }
         if self.frames.is_multiple_of(hints::SAVE_EVERY) {
             if let Some(hints) = &mut self.hints {
                 hints.save();
@@ -770,6 +935,7 @@ impl System {
     /// the DSP finishing an audio frame, it plays its voices one frame on and
     /// interrupts the title, whose sound library does one update per interrupt.
     fn audio_frame(&mut self) {
+        dual::touched();
         // the whole opening froze until this ran every 4.9 ms. goddamn audio timing
         if self.services.dsp.running {
             services::dsp::advance(self);
@@ -880,13 +1046,17 @@ impl System {
     /// waits for the GPU thread to finish everything given to it, so the
     /// GPU's state can be looked at, and raises what it finished.
     pub fn wait_gpu(&mut self) {
+        self.wait_gpu_idle();
+        self.gpu_interrupts();
+    }
+
+    fn wait_gpu_idle(&self) {
         let Some(queue) = &self.gpu_queue else { return };
         if queue.pending.load(Ordering::Acquire) > 0 {
             let start = std::time::Instant::now();
             queue.waiter.wait(|| queue.pending.load(Ordering::SeqCst) == 0);
             GPU_WAITED.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        self.gpu_interrupts();
     }
 
     /// raises the interrupts of the GPU work that finished.
@@ -896,6 +1066,7 @@ impl System {
             return false;
         }
         queue.finished.store(0, Ordering::Release);
+        dual::touched();
         let finished = std::mem::take(&mut *queue.done.lock().unwrap());
         for interrupt in finished {
             services::gsp::signal_interrupt(self, interrupt);
@@ -1288,6 +1459,7 @@ fn interpreted_at(address: u32) {
 impl Drop for System {
     /// what the interpreter ran lasts past the run.
     fn drop(&mut self) {
+        dual::finish(self);
         if let Some(counts) = INTERPRETED.lock().unwrap().take() {
             let mut busiest: Vec<_> = counts.into_iter().collect();
             busiest.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
@@ -1784,7 +1956,7 @@ mod tests {
         // SAFETY: a table that lives on, of code working on a context as
         // 3dsrecomp's does
         let linked = unsafe { recompiled::Linked::new(0, abi, entries.as_ptr().cast(), entries.len() as u32, std::ptr::null(), 0) };
-        system.recompiled = Some(recompiled::Library::linked(&linked).unwrap());
+        system.recompiled = Some(std::sync::Arc::new(recompiled::Library::linked(&linked).unwrap()));
         system
     }
 

@@ -18,6 +18,7 @@
 mod busy;
 mod crash;
 mod font;
+mod hint;
 pub mod input;
 mod keyboard;
 mod layout;
@@ -86,7 +87,7 @@ use crate::font::{Canvas, Font};
 use crate::input::{Pad, B, FN, L1, L2, L3, R1, R2, R3, SELECT, START};
 use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings};
+use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, Rotation, Settings, Stick};
 
 /// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
@@ -164,7 +165,12 @@ pub fn run(mut args: Vec<String>) {
         let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
         // POCKET_NATIVE_LOG=file logs there in place of standard error, which
         // goes nowhere in an Android app
-        let file = std::env::var_os("POCKET_NATIVE_LOG").and_then(|path| std::fs::File::create(path).ok());
+        // the last run's kept beside it, a crash's lines not lost to a restart
+        let file = std::env::var_os("POCKET_NATIVE_LOG").and_then(|path| {
+            let path = std::path::PathBuf::from(path);
+            let _ = std::fs::rename(&path, path.with_extension("prev.txt"));
+            std::fs::File::create(path).ok()
+        });
         let crash_log = file.as_ref().and_then(|file| file.try_clone().ok()).map(std::os::fd::IntoRawFd::into_raw_fd);
         if let Some(file) = file {
             logger.target(env_logger::Target::Pipe(Box::new(file)));
@@ -193,13 +199,25 @@ pub fn run(mut args: Vec<String>) {
     let data = PathBuf::from(std::env::var_os("ZAKURO_DATA").unwrap_or_else(|| ".".into()));
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
+    // a game made only for Europe or Australia starts on a console of its own region
+    if !game_path.exists() {
+        if loader::region_lockout(&path).is_some_and(|regions| regions & 2 == 0 && regions & 0xC != 0) {
+            game.region = zakuro_core::services::cfg::REGION_EUROPE;
+            log::info!("a game for Europe, it starts on a European console");
+        }
+    }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
     let settings_path = settings::config_dir().join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
+    // the old default, which games put in every name field
+    if settings.name == "Zakuro" {
+        settings.name = "Player".into();
+    }
     // the layout this game was left in, over the one used last
     (settings.layout, settings.swapped) = (game.layout.unwrap_or(settings.layout), game.swapped.unwrap_or(settings.swapped));
+    settings.frame_cap = game.frame_cap.unwrap_or(settings.frame_cap);
     // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
@@ -356,6 +374,7 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
+    let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     loop {
         let began = Instant::now();
         let (mut keys, mut axes, fingers, second_touch, pad_used, osh_pb, motion) = {
@@ -366,6 +385,7 @@ pub fn run(mut args: Vec<String>) {
             pad.lifted.clear();
             (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.osh_pb, pad.motion)
         };
+        layout::PAD_USED.store(pad_used, std::sync::atomic::Ordering::Relaxed);
         if input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("asked to quit");
             break;
@@ -404,6 +424,10 @@ pub fn run(mut args: Vec<String>) {
                 if let Some((across, down)) = held.stick {
                     axes[0] = (across * input::STICK) as i32;
                     axes[1] = (down * input::STICK) as i32;
+                }
+                if let Some((across, down)) = held.c_stick {
+                    axes[3] = (across * input::STICK) as i32;
+                    axes[4] = (down * input::STICK) as i32;
                 }
                 held.free.first().copied()
             }
@@ -493,7 +517,7 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Resume => {
                     settings::save(&settings_path, &settings);
-                    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+                    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
                 }
@@ -546,8 +570,9 @@ pub fn run(mut args: Vec<String>) {
             tilt_from = (Instant::now(), false);
         }
         // the right stick as the C-stick, L2 and R2 as ZL and ZR, which
-        // leaves tilting and touching to the cursor's way
-        let c_stick = settings.right_stick == RightStick::CStick;
+        // leaves tilting and touching to the cursor's way; the touch
+        // controls' C-stick, ZL and ZR always are
+        let c_stick = settings.right_stick == RightStick::CStick || on_screen.is_some();
         let reversed = |reverse: bool| if reverse { -1.0 } else { 1.0 };
         let tilt = if keys.contains(&L2) && !c_stick {
             (input::stick(axes[3]) * reversed(settings.reverse_tilt_x), input::stick(axes[4]) * reversed(settings.reverse_tilt_y))
@@ -604,7 +629,10 @@ pub fn run(mut args: Vec<String>) {
         }
         let step = input::cursor_step(settings.touch_speed);
         if c_stick || !keys.contains(&L2) {
-            let (across, down) = if settings.dpad == Dpad::Touch { input::dpad(&keys) } else { (0.0, 0.0) };
+            let (mut across, mut down) = if settings.dpad == Dpad::Touch { input::dpad(&keys) } else { (0.0, 0.0) };
+            if settings.left_stick == Stick::Touch {
+                (across, down) = (across + input::stick(axes[0]), down + input::stick(axes[1]));
+            }
             let (x, y) = if c_stick { (0.0, 0.0) } else { (input::stick(axes[3]), input::stick(axes[4])) };
             let was = cursor;
             cursor.0 = (cursor.0 + (x + across).clamp(-1.0, 1.0) * step).clamp(0.0, 319.0);
@@ -775,6 +803,9 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         let now = Instant::now();
+        if let Some(hint) = &hint {
+            hint.report(now - began);
+        }
         if next > now {
             std::thread::sleep(next - now);
         } else if now - next > frame * 4 {
@@ -795,7 +826,7 @@ pub fn run(mut args: Vec<String>) {
         std::process::exit(code);
     }
     settings::save(&settings_path, &settings);
-    (game.layout, game.swapped) = (Some(settings.layout), Some(settings.swapped));
+    (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
     settings::save(&game_path, &game);
     system.stop_gpu();
     if let Some(before) = BEFORE_EXIT.get() {
@@ -850,7 +881,8 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let screen = (elapsed >= Duration::from_millis(250)).then(|| {
             let remaining = from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64));
             let mut canvas = Canvas::new(font, PANEL);
-            menu::preparing(&mut canvas, PANEL, done, total, remaining);
+            let loading = done > 0 && zakuro_gpu::loaded_programs() * 10 >= done * 9;
+            menu::preparing(&mut canvas, PANEL, done, total, remaining, loading);
             Arc::new(canvas.finish())
         });
         system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, false);

@@ -43,6 +43,7 @@ struct Saved {
     out: PathBuf,
     keys: Option<PathBuf>,
     precache: bool,
+    game_only: bool,
 }
 
 impl Saved {
@@ -53,6 +54,7 @@ impl Saved {
             out: value("out=").unwrap_or_else(|| kit.join("build")),
             keys: value("keys=").or_else(|| Some(kit.join("aes_keys.txt")).filter(|keys| keys.is_file())),
             precache: text.lines().any(|line| line == "precache=1"),
+            game_only: text.lines().any(|line| line == "game_only=1"),
         }
     }
 
@@ -63,6 +65,9 @@ impl Saved {
         }
         if self.precache {
             text += "precache=1\n";
+        }
+        if self.game_only {
+            text += "game_only=1\n";
         }
         let _ = std::fs::write(kit.join("kit.txt"), text);
     }
@@ -102,6 +107,7 @@ impl App {
         let (send, newer) = channel();
         let checking = kit.clone();
         std::thread::spawn(move || drop(send.send(jobs::newer_version(&checking))));
+        let checking_engine = check_engine(&kit);
         let mut app = App {
             saved: Saved::load(&kit),
             list: games::compatibility(&kit),
@@ -113,7 +119,7 @@ impl App {
             job: None,
             show_log: false,
             engine: None,
-            checking_engine: Some(check_engine()),
+            checking_engine: Some(checking_engine),
             newer: Some(newer),
             update: None,
             message: problem,
@@ -156,7 +162,7 @@ impl App {
 
     fn start(&mut self, kind: Kind) {
         let roms: Vec<PathBuf> = self.games.iter().filter(|game| game.selected).map(|game| game.path.clone()).collect();
-        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, &roms) {
+        match Job::start(&self.kit, kind, &self.saved.out, self.saved.keys.as_deref(), self.saved.precache, self.saved.game_only, &roms) {
             Ok(job) => {
                 self.job = Some(job);
                 self.message = None;
@@ -272,6 +278,9 @@ impl eframe::App for App {
                         Some(Engine::Running(engine)) => {
                             ui.label(egui::RichText::new(format!("builds with {engine}")).weak());
                         }
+                        Some(Engine::Native) => {
+                            ui.label(egui::RichText::new("builds on this PC").weak());
+                        }
                         Some(Engine::Stopped(engine)) => {
                             check_again = ui.button("Check again").clicked();
                             let name = if engine == "docker" { "Docker Desktop" } else { "Podman" };
@@ -293,7 +302,7 @@ impl eframe::App for App {
                     }
                     if check_again {
                         self.engine = None;
-                        self.checking_engine = Some(check_engine());
+                        self.checking_engine = Some(check_engine(&self.kit));
                     }
                 });
             });
@@ -325,10 +334,15 @@ impl eframe::App for App {
             if ui.add_enabled(idle, precache).on_hover_text(hint).changed() {
                 self.saved.store(&self.kit);
             }
+            let game_only = egui::Checkbox::new(&mut self.saved.game_only, "Build games only");
+            let hint = "For a handheld or the Android app that already has Pocket Native: the build has just the games, without Pocket Native itself. Copy the \"Pocket Native\" folder it makes over the one you have; the games go in beside the ones there.";
+            if ui.add_enabled(idle, game_only).on_hover_text(hint).changed() {
+                self.saved.store(&self.kit);
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let selected = self.games.iter().filter(|game| game.selected).count();
-                let can = !self.running() && matches!(self.engine, Some(Engine::Running(_)));
+                let can = !self.running() && matches!(self.engine, Some(Engine::Running(_) | Engine::Native));
                 let build = egui::Button::new(egui::RichText::new(format!("Build {selected} game{}", if selected == 1 { "" } else { "s" })).size(18.0)).min_size(egui::vec2(160.0, 36.0));
                 if ui.add_enabled(can && selected > 0, build).clicked() {
                     self.start(Kind::Build);
@@ -408,10 +422,11 @@ impl eframe::App for App {
 
 /// the container engine looked for off the window's thread, as docker info
 /// can take a moment.
-fn check_engine() -> Receiver<Engine> {
+fn check_engine(kit: &Path) -> Receiver<Engine> {
     let (send, receive) = channel();
+    let kit = kit.to_owned();
     std::thread::spawn(move || {
-        let _ = send.send(jobs::engine());
+        let _ = send.send(jobs::engine(&kit));
     });
     receive
 }

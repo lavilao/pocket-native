@@ -71,7 +71,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// the advanced settings that turn on and off, see settings::Advanced: the
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
-const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 34] = [
+const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Draws the bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns the ten speed hacks below on or off together. Off is the first thing to try when a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks pictures against memory at a few spots only. Try Off if old pictures or garbage stay after a scene change."),
@@ -106,6 +106,8 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 34] = [
     ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."),
     ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."),
     ("While shaders build", |a| &mut a.stand_ins, ["Leave out", "Stand-in"], "Stand-in draws new things plainly at once while their shaders build, no pop-in. Leave out keeps frames faster."),
+    ("New 3DS third core", |a| &mut a.third_core, ON_OFF, "A New 3DS game's third core on a core of its own. Helps with 6 or more cores, a bit slower on 4: try both."),
+    ("3DS second core", |a| &mut a.second_core, ON_OFF, "A game's second core on a core of its own. About even for most games in tests, a few may gain: try it on a slow one."),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -194,7 +196,7 @@ fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
             ("Applies at once", vec![Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
             ("Speed hacks - requires restart", toggles(1..=11)),
             ("Graphics - requires restart", [toggles(12..=18), vec![Field::Toggle(31)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(33)]].concat()),
-            ("CPU - requires restart", toggles(23..=24)),
+            ("CPU - requires restart", [toggles(23..=24), toggles(34..=35)].concat()),
             ("Loading - requires restart", toggles(25..=27)),
             ("System - requires restart", vec![Field::Language, Field::Region, Field::Name, Field::Toggle(32)]),
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
@@ -267,7 +269,15 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
         Field::TouchSpeed => ("Touch cursor speed", format!("{:?}", settings.touch_speed)),
         Field::Cursor => ("Touch cursor", format!("{:?}", settings.cursor)),
         Field::Buttons => ("A/B layout", format!("{:?}", settings.buttons)),
-        Field::LeftStick => ("Left stick", if settings.left_stick == Stick::CirclePad { "Circle pad" } else { "D-pad" }.into()),
+        Field::LeftStick => (
+            "Left stick",
+            match settings.left_stick {
+                Stick::CirclePad => "Circle pad",
+                Stick::Dpad => "D-pad",
+                Stick::Touch => "Touch cursor",
+            }
+            .into(),
+        ),
         Field::Dpad => {
             let dpad = match settings.dpad {
                 Dpad::Dpad => "D-pad",
@@ -342,7 +352,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::TouchSpeed => settings.touch_speed = step(&[Speed::Slow, Speed::Normal, Speed::Fast], settings.touch_speed, by),
         Field::Cursor => settings.cursor = step(&[Cursor::Auto, Cursor::Shown, Cursor::Hidden], settings.cursor, by),
         Field::Buttons => settings.buttons = step(&[Buttons::Nintendo, Buttons::Xbox], settings.buttons, by),
-        Field::LeftStick => settings.left_stick = step(&[Stick::CirclePad, Stick::Dpad], settings.left_stick, by),
+        Field::LeftStick => settings.left_stick = step(&[Stick::CirclePad, Stick::Dpad, Stick::Touch], settings.left_stick, by),
         Field::Dpad => settings.dpad = step(&[Dpad::Dpad, Dpad::CirclePad, Dpad::Touch], settings.dpad, by),
         Field::RightStick => settings.right_stick = step(&[RightStick::Cursor, RightStick::CStick], settings.right_stick, by),
         Field::ReverseTiltX => settings.reverse_tilt_x = !settings.reverse_tilt_x,
@@ -384,8 +394,8 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Resolution => "How sharp the 3D is drawn, times the 3DS's own. Higher takes more GPU. Restart the game for it.",
         Field::Smooth => "Smooths the picture as it is scaled up. Off is sharper, with uneven pixels.",
         Field::Stretch => "With a screen on each display, the screens stretched over theirs: no bars, but out of shape.",
-        Field::Interpolate => "Fills in pictures halfway between a game's, up to 30 or 60 a second. 30 costs half as much GPU time.",
-        Field::ShowFps => "Pictures a second and the temperature, in the bottom right corner.",
+        Field::Interpolate => "Fills in pictures halfway between a game's, up to 30 or 60 a second.",
+        Field::ShowFps => "Displays fps and temps.",
         Field::ShowClock => "The battery and a 12-hour clock, in the bottom left corner.",
         Field::ShowBuilding => "The box in the top left corner while new shaders build. Off hides it, they still build.",
         Field::ShowSaving => "The word in the top right corner while the game saves, to leave the power on. Off hides it.",
@@ -396,7 +406,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::TouchSpeed => "How fast the right stick moves the touch cursor. R2 or R3 touches.",
         Field::Cursor => "The cursor over the bottom screen. Auto hides it on two screens but while the stick moves it.",
         Field::Buttons => "Which face buttons are A and B: where Nintendo puts them, or where Xbox does.",
-        Field::LeftStick => "The left stick as the circle pad, or as the d-pad.",
+        Field::LeftStick => "The left stick as the circle pad, the d-pad, or the touch cursor, for handhelds with one stick.",
         Field::Dpad => "The d-pad as itself, the circle pad or the touch cursor. FN or L3 with Select switches it in game.",
         Field::RightStick => "The touch cursor, or the C-stick with L2 and R2 as ZL and ZR for New 3DS games. R3 switches it in game.",
         Field::ReverseTiltX => "Holding L2, the right stick tilts the console. On tilts it the other way left and right.",
@@ -404,7 +414,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::TouchControls => "Buttons and a circle pad on the touch screen. They hide while a gamepad is used.",
         Field::EditControls => "Move and size the touch controls, for the way the screen is held now. Done or FN to finish.",
         Field::Resume => "Back to the game. B or FN does the same.",
-        Field::Advanced => "This game's switches for speed and for games that do not run right, each with a hint.",
+        Field::Advanced => "This game's switches for speed and for games that do not run right.",
         Field::Reset => "Starts the game again from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Back to the game list." } else { "Back to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
@@ -648,12 +658,12 @@ impl Menu {
 /// the screen a start shows while it builds the shaders the game's list
 /// and the kit's precache list hold, how many of how many and about how
 /// long is left, before the game itself.
-pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>) {
+pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>, loading: bool) {
     let (width, height) = (width as f32, height as f32);
     let centred = |canvas: &mut Canvas, size: usize, text: &str, y: f32, color: [u8; 3]| canvas.text(size, text, (width - canvas.measure(size, text)) / 2.0, y, rgba(color, 255), false);
     let [logo_width, logo_height] = Canvas::logo_size();
     canvas.logo(((width - logo_width) / 2.0).round(), height / 2.0 - 52.0 - logo_height, rgba(TEXT, 255));
-    centred(canvas, BIG, "Preparing shaders", height / 2.0 - 40.0, TEXT);
+    centred(canvas, BIG, if loading { "Loading shaders" } else { "Preparing shaders" }, height / 2.0 - 40.0, TEXT);
     let (left, right, top) = (width * 0.2, width * 0.8, height / 2.0);
     canvas.fill([left, top, right, top + 10.0], rgba([32, 48, 72], 255));
     canvas.fill([left, top, left + (right - left) * done as f32 / total.max(1) as f32, top + 10.0], rgba(TEXT, 255));
@@ -663,8 +673,13 @@ pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, 
         None => format!("{done} of {total}"),
     };
     centred(canvas, SMALL, &count, top + 22.0, DIM);
-    centred(canvas, SMALL, "Only on a first start, or when the game used new ones last time", top + 44.0, DIM);
-    centred(canvas, SMALL, "Press B to skip the rest, which build as you play", top + 80.0, TEXT);
+    if loading {
+        centred(canvas, SMALL, "The ones built before, a few seconds every start", top + 44.0, DIM);
+        centred(canvas, SMALL, "Press B to skip the rest, which load as you play", top + 80.0, TEXT);
+    } else {
+        centred(canvas, SMALL, "Only on a first start, or when the game used new ones last time", top + 44.0, DIM);
+        centred(canvas, SMALL, "Press B to skip the rest, which build as you play", top + 80.0, TEXT);
+    }
 }
 
 /// what the bottom corners show while the game runs: the frame rate and the

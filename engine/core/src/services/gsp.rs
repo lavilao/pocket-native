@@ -50,7 +50,9 @@ pub struct GxCommand {
 
 #[derive(Default)]
 pub struct GspState {
-    pub shared_memory_handle: Option<u32>,
+    /// the block, the service's to keep: each registration gets a handle
+    /// of its own, a title closing one and registering again a new one
+    pub shared_memory: Option<crate::kernel::object::ObjectId>,
     pub shared_memory_address: u32,
     /// event the client waits on for relayed interrupts.
     pub interrupt_event: Option<u32>,
@@ -276,7 +278,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 system.kernel.objects.release(old);
             }
 
-            let handle = ensure_shared_memory(system);
+            let block = ensure_shared_memory(system);
+            let handle = system.kernel.handles.create(&mut system.kernel.objects, block, "GSP shared memory");
             let index = system.services.gsp.thread_index;
             log::debug!("gsp: registered interrupt relay queue, slot {index}");
             // 0x2A07 alongside success tells the caller the GPU was already
@@ -360,10 +363,10 @@ fn fill_width(control: u32) -> u32 {
     }
 }
 
-/// creates the shared memory block on first use and maps it for the client.
-fn ensure_shared_memory(system: &mut System) -> u32 {
-    if let Some(handle) = system.services.gsp.shared_memory_handle {
-        return handle;
+/// the shared memory block, made on first use.
+fn ensure_shared_memory(system: &mut System) -> crate::kernel::object::ObjectId {
+    if let Some(block) = system.services.gsp.shared_memory {
+        return block;
     }
 
     let block = system
@@ -382,12 +385,9 @@ fn ensure_shared_memory(system: &mut System) -> u32 {
             paddr: block.addr,
             mapped_at: None,
         }));
-    let handle = system
-        .kernel
-        .handles
-        .create(&mut system.kernel.objects, object, "GSP shared memory");
-    system.services.gsp.shared_memory_handle = Some(handle);
-    handle
+    system.kernel.objects.add_ref(object);
+    system.services.gsp.shared_memory = Some(object);
+    object
 }
 
 /// address of this client's interrupt queue inside the shared block.
@@ -406,24 +406,57 @@ fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
     }
 }
 
+/// a queue header word the game shares, changed from what was read to new
+/// only if it is still that, as the game's own ldrex/strex on it: other cores'
+/// code may run meanwhile. a byte of it at a time, as before, without a view.
+fn swap_header(system: &mut System, at: u32, read: u32, new: u32) -> bool {
+    let base = system.memory.fastmem();
+    if base.is_null() {
+        system.memory.write32(at, new);
+        return true;
+    }
+    // SAFETY: the guest's word at an aligned address in the host's view of it
+    let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(base.add(at as usize) as *mut u32) };
+    let swapped = word.compare_exchange(read, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    if let Err(now) = swapped {
+        raced(read, now);
+    }
+    swapped.is_ok()
+}
+
+/// a header the game changed between the service reading and writing it,
+/// another core's code running meanwhile: logged, the first and every 1000th.
+fn raced(read: u32, now: u32) {
+    let what = "queue header";
+    static RACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if read != now {
+        let n = RACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 20 || n % 1000 == 0 {
+            log::warn!("gsp: the {what} changed under the service, read {read:#06x}, now {now:#06x}, {n} so far");
+        }
+    }
+}
+
 /// posts an interrupt to the client and signals its event.
 pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
     let Some(queue) = interrupt_queue_address(system) else {
         return;
     };
 
-    let index = system.memory.read8(queue) as u32;
-    let count = system.memory.read8(queue + 1) as u32;
-
-    if count >= 0x34 {
-        // the queue is full, hardware sets the error byte and drops it.
-        system.memory.write8(queue + 2, 1);
-        return;
+    loop {
+        let header = system.memory.read32(queue);
+        let (index, count) = (header & 0xFF, (header >> 8) & 0xFF);
+        if count >= 0x34 {
+            // the queue is full, hardware sets the error byte and drops it.
+            system.memory.write8(queue + 2, 1);
+            return;
+        }
+        let slot = (index + count) % 0x34;
+        system.memory.write8(queue + 0xC + slot, interrupt as u8);
+        if swap_header(system, queue, header, header & !0xFF00 | (count + 1) << 8) {
+            break;
+        }
     }
-
-    let slot = (index + count) % 0x34;
-    system.memory.write8(queue + 0xC + slot, interrupt as u8);
-    system.memory.write8(queue + 1, (count + 1) as u8);
 
     if let Some(object) = system.services.gsp.interrupt_event_object {
         system.kernel.signal_event(object);
@@ -482,9 +515,10 @@ fn process_command_queue(system: &mut System) {
         // consume it before running, so a command that re-enters GSP sees a
         // consistent ring.
         let next_index = (index + 1) % 15;
-        system
-            .memory
-            .write32(ring, next_index | ((count - 1) << 8));
+        // its other bytes the game's, kept
+        if !swap_header(system, ring, control, control & !0xFFFF | next_index | ((count - 1) << 8)) {
+            continue;
+        }
 
         execute_command(system, command);
     }
@@ -579,6 +613,24 @@ mod tests {
     use crate::memory::{MemoryState, Permission};
     use crate::{Config, System};
 
+    /// a title that closes its handle to the block and registers again, as
+    /// Dragon Quest VII does, gets a handle it can map, not the closed one.
+    #[test]
+    fn registering_again_after_closing_the_block_hands_out_a_live_handle() {
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        let register = |system: &mut System| {
+            buffer.set(&mut system.memory, 0, Header::new(command::REGISTER_INTERRUPT_RELAY_QUEUE, 1, 2).0);
+            crate::services::handle_request(system, crate::services::Target::service("gsp::Gpu".into(), 0));
+            buffer.get(&mut system.memory, 4)
+        };
+        let first = register(&mut system);
+        let kernel = &mut system.kernel;
+        assert!(kernel.handles.close(&mut kernel.objects, first));
+        let second = register(&mut system);
+        assert_ne!(first, second);
+        assert_eq!(system.kernel.resolve(second), system.services.gsp.shared_memory);
+    }
+
     /// a New 3DS keeps the linear heap at 0x30000000, past physical FCRAM,
     /// so a GX command naming it there is left as it is, not moved again.
     #[test]
@@ -594,9 +646,7 @@ mod tests {
     /// can write into the FrameBufferInfo table the way a game would.
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
-        ensure_shared_memory(&mut system);
-        let handle = system.services.gsp.shared_memory_handle.unwrap();
-        let object = system.kernel.resolve(handle).unwrap();
+        let object = ensure_shared_memory(&mut system);
         let paddr = match system.kernel.objects.get(object) {
             Some(KObject::SharedMemory(block)) => block.paddr,
             _ => panic!("expected the GSP block to exist"),

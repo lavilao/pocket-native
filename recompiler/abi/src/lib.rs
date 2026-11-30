@@ -11,7 +11,7 @@ use std::path::PathBuf;
 pub const HEADER: &str = include_str!("../recomp.h");
 
 /// the interface version, which code has to match to be run.
-pub const ABI: u32 = 7;
+pub const ABI: u32 = 8;
 
 /// the oldest version the host still runs, whose code stops at every svc
 /// and never reaches the host's.
@@ -42,7 +42,9 @@ pub fn library_dir() -> Option<PathBuf> {
 /// the file a title's library goes by, named after its title id, with the
 /// system's extension for them, so, dll or dylib.
 pub fn library_name(program_id: u64) -> String {
-    format!("{program_id:016X}.{}", std::env::consts::DLL_EXTENSION)
+    // a library built for another machine, RECOMP_TARGET, is named as it
+    let extension = std::env::var("RECOMP_TARGET").ok().filter(|target| !target.is_empty()).map_or(std::env::consts::DLL_EXTENSION, |target| if target.contains("windows") { "dll" } else { "so" });
+    format!("{program_id:016X}.{extension}")
 }
 
 /// the library installed for a title, if there is one.
@@ -88,6 +90,7 @@ pub struct Context {
     pub host: *const Host,
     pub user: *mut c_void,
     pub fastmem: *mut u8,
+    pub exclusive_value: u64,
 }
 
 #[repr(C)]
@@ -163,8 +166,9 @@ pub struct Library {
     count: usize,
     modules: *const Module,
     module_count: usize,
-    /// the modules placed somewhere, as base, size and index.
-    placed: Vec<(u32, u32, usize)>,
+    /// the modules placed somewhere, as base, size and index, which a core
+    /// may look in while another places one.
+    placed: std::sync::RwLock<Vec<(u32, u32, usize)>>,
     /// built with RECOMP_FASTMEM, so the host has to give it Context::fastmem.
     fastmem: bool,
     /// the library the tables are in, none when they are linked in.
@@ -217,7 +221,7 @@ impl Library {
             count: linked.count as usize,
             modules: linked.modules as *const Module,
             module_count: linked.module_count as usize,
-            placed: Vec::new(),
+            placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
             #[cfg(feature = "load")]
             _library: None,
@@ -246,7 +250,8 @@ impl Library {
             entries.binary_search_by_key(&address, |entry| entry.address).ok().map(|i| entries[i].code)
         };
         find(self.entries(), address).or_else(|| {
-            let &(base, _, index) = self.placed.iter().find(|&&(base, size, _)| address.wrapping_sub(base) < size)?;
+            let placed = self.placed.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let &(base, _, index) = placed.iter().find(|&&(base, size, _)| address.wrapping_sub(base) < size)?;
             find(self.modules()[index].entries(), address - base)
         })
     }
@@ -258,15 +263,16 @@ impl Library {
 
     /// tells the code of module index where it was loaded, zero when it goes
     /// away.
-    pub fn place(&mut self, index: usize, base: u32) {
+    pub fn place(&self, index: usize, base: u32) {
         let module = &self.modules()[index];
         // SAFETY: base points at the module's variable beside the code, which
         // the code only reads on entry
         unsafe { *module.base = base };
         let size = module.size;
-        self.placed.retain(|&(_, _, i)| i != index);
+        let mut placed = self.placed.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        placed.retain(|&(_, _, i)| i != index);
         if base != 0 {
-            self.placed.push((base, size, index));
+            placed.push((base, size, index));
         }
     }
 }

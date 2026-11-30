@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use zakuro_cpu::{Bus, Cpu, Exit};
@@ -21,18 +22,28 @@ pub fn installed(program_id: u64) -> Option<std::path::PathBuf> {
     recomp_abi::installed(program_id)
 }
 
-/// recompiled code, and how much of its work it handed back.
+/// recompiled code, and how much of its work it handed back. both cores
+/// run it, each with a found of its own.
 pub struct Library {
     code: recomp_abi::Library,
     /// instructions the code handed to the interpreter one at a time.
-    fallbacks: Cell<u64>,
+    fallbacks: AtomicU64,
     /// svcs the code ran in place and went on after.
-    in_place: Cell<u64>,
+    in_place: AtomicU64,
     /// the code found for addresses lately, each in a slot its address
-    /// picks. a jump through a register looks its target up, which is a
-    /// search through every function otherwise.
-    found: Box<[Found]>,
+    /// picks, a jump through a register looks its target up, which is a
+    /// search through every function otherwise. one for each core.
+    found: [Box<[Found]>; 3],
+    /// modules placed so far, and as each core's found last knew it, which
+    /// it starts over when that is behind.
+    placings: AtomicU64,
+    seen: [AtomicU64; 3],
 }
+
+// SAFETY: each core reads and fills its own found only; the code's tables
+// keep what modules are placed behind a lock
+unsafe impl Sync for Library {}
+unsafe impl Send for Library {}
 
 /// a slot of Library::found, an address and the code found for it.
 type Found = Cell<(u32, Option<Code>)>;
@@ -92,37 +103,40 @@ unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
     unsafe { &mut *((*ctx).user as *mut Machine) }
 }
 
-/// the memory the code runs on.
-///
-/// # Safety
-///
-/// as for machine, and nothing else may hold the system.
-unsafe fn memory<'a>(ctx: *mut Context) -> &'a mut Memory {
-    unsafe { &mut (*machine(ctx).system).memory }
+/// a slow access, past the host's view: under the lock while other cores'
+/// threads run, as they may change the memory's other parts meanwhile.
+unsafe fn locked<T>(ctx: *mut Context, access: impl FnOnce(&mut Memory) -> T) -> T {
+    unsafe {
+        let system = &mut *machine(ctx).system;
+        crate::dual::acquire(system);
+        let value = access(&mut system.memory);
+        crate::dual::release(system);
+        value
+    }
 }
 
 unsafe extern "C" fn read8(ctx: *mut Context, address: u32) -> u8 {
-    unsafe { memory(ctx).read8(address) }
+    unsafe { locked(ctx, |memory| memory.read8(address)) }
 }
 
 unsafe extern "C" fn read16(ctx: *mut Context, address: u32) -> u16 {
-    unsafe { memory(ctx).read16(address) }
+    unsafe { locked(ctx, |memory| memory.read16(address)) }
 }
 
 unsafe extern "C" fn read32(ctx: *mut Context, address: u32) -> u32 {
-    unsafe { memory(ctx).read32(address) }
+    unsafe { locked(ctx, |memory| memory.read32(address)) }
 }
 
 unsafe extern "C" fn write8(ctx: *mut Context, address: u32, value: u8) {
-    unsafe { memory(ctx).write8(address, value) }
+    unsafe { locked(ctx, |memory| memory.write8(address, value)) }
 }
 
 unsafe extern "C" fn write16(ctx: *mut Context, address: u32, value: u16) {
-    unsafe { memory(ctx).write16(address, value) }
+    unsafe { locked(ctx, |memory| memory.write16(address, value)) }
 }
 
 unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
-    unsafe { memory(ctx).write32(address, value) }
+    unsafe { locked(ctx, |memory| memory.write32(address, value)) }
 }
 
 fn ctx_thumb(ctx: *mut Context) -> u32 {
@@ -132,36 +146,61 @@ fn ctx_thumb(ctx: *mut Context) -> u32 {
 
 /// sets the cpu's flush-to-zero and default NaN as fpscr has them, which the
 /// code built for ARM64 leaves to it, handing back what it had.
-#[cfg(target_arch = "aarch64")]
 fn float_mode(fpscr: u32) -> u64 {
-    let old: u64;
-    // SAFETY: only the two bits change, which nothing but float results reads
-    unsafe { std::arch::asm!("mrs {old}, fpcr", "msr fpcr, {new}", old = out(reg) old, new = in(reg) (fpscr & 0x0300_0000) as u64) };
+    let (old, new) = (fpcr(), (fpscr & 0x0300_0000) as u64);
+    if old != new {
+        restore_float_mode(new);
+    }
     old
 }
 
 #[cfg(target_arch = "aarch64")]
+fn fpcr() -> u64 {
+    let fpcr: u64;
+    // SAFETY: reading it changes nothing
+    unsafe { std::arch::asm!("mrs {fpcr}, fpcr", fpcr = out(reg) fpcr) };
+    fpcr
+}
+
+#[cfg(target_arch = "aarch64")]
 fn restore_float_mode(fpcr: u64) {
-    // SAFETY: as float_mode
+    // SAFETY: only the two bits change, which nothing but float results reads
     unsafe { std::arch::asm!("msr fpcr, {fpcr}", fpcr = in(reg) fpcr) };
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn float_mode(_fpscr: u32) -> u64 {
+fn fpcr() -> u64 {
     0
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 fn restore_float_mode(_fpcr: u64) {}
 
+/// the host's float mode, back when this goes: the title's stays on between
+/// the code's runs in a frame, setting it costs as much as a few calls.
+pub struct HostFloatMode(u64);
+
+impl HostFloatMode {
+    pub fn keep() -> HostFloatMode {
+        HostFloatMode(fpcr())
+    }
+}
+
+impl Drop for HostFloatMode {
+    fn drop(&mut self) {
+        restore_float_mode(self.0);
+    }
+}
+
 /// runs one instruction the code left to the interpreter.
 unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
     unsafe {
         let machine = machine(ctx);
-        machine.library.fallbacks.set(machine.library.fallbacks.get() + 1);
+        machine.library.fallbacks.fetch_add(1, Ordering::Relaxed);
         crate::interpreted_at(address | ctx_thumb(ctx));
         let ctx = &mut *ctx;
         let system = &mut *machine.system;
+        crate::dual::acquire(system);
         load(ctx, &mut system.cpu);
         system.cpu.regs[15] = address;
         let fpscr = system.cpu.vfp.fpscr;
@@ -170,6 +209,7 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
             float_mode(system.cpu.vfp.fpscr);
         }
         store(&system.cpu, ctx);
+        crate::dual::release(system);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
             machine.pending = exit;
@@ -208,6 +248,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             return;
         }
         let system = &mut *machine.system;
+        crate::dual::acquire(system);
         // as far as the step goes, the code stopped at the svc
         let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         machine.ran += ran;
@@ -225,7 +266,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
                 ctx.budget = budget.min(i32::MAX as u64) as i32;
                 machine.event = event;
                 machine.went_on = true;
-                machine.library.in_place.set(machine.library.in_place.get() + 1);
+                machine.library.in_place.fetch_add(1, Ordering::Relaxed);
             }
             None => {
                 // the step does the rest, the event looked at already
@@ -235,6 +276,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             }
         }
         machine.budget = ctx.budget;
+        crate::dual::release(system);
     }
 }
 
@@ -250,6 +292,7 @@ fn load(ctx: &Context, cpu: &mut Cpu) {
     cpu.cpsr.ge = ctx.ge;
     cpu.cpsr.thumb = ctx.thumb != 0;
     cpu.exclusive_addr = (ctx.exclusive != 0).then_some(ctx.exclusive_address);
+    cpu.exclusive_value = ctx.exclusive_value;
 }
 
 fn store(cpu: &Cpu, ctx: &mut Context) {
@@ -263,6 +306,7 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
     ctx.thumb = cpu.cpsr.thumb as u8;
     ctx.exclusive = cpu.exclusive_addr.is_some() as u8;
     ctx.exclusive_address = cpu.exclusive_addr.unwrap_or(0);
+    ctx.exclusive_value = cpu.exclusive_value;
     ctx.tls = cpu.cp15.thread_id_ro;
 }
 
@@ -283,8 +327,16 @@ impl Library {
     }
 
     fn new(code: recomp_abi::Library) -> Library {
-        Library { code, fallbacks: Cell::new(0), in_place: Cell::new(0), found: Library::nothing_found() }
+        Library {
+            code,
+            fallbacks: AtomicU64::new(0),
+            in_place: AtomicU64::new(0),
+            found: [Library::nothing_found(), Library::nothing_found(), Library::nothing_found()],
+            placings: AtomicU64::new(0),
+            seen: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        }
     }
+
 
     /// every slot of found empty, an address no code starts at in each.
     fn nothing_found() -> Box<[Found]> {
@@ -293,12 +345,12 @@ impl Library {
 
     /// how many instructions the code has handed to the interpreter.
     pub fn fallbacks(&self) -> u64 {
-        self.fallbacks.get()
+        self.fallbacks.load(Ordering::Relaxed)
     }
 
     /// how many svcs the code ran in place, going on after them.
     pub fn in_place(&self) -> u64 {
-        self.in_place.get()
+        self.in_place.load(Ordering::Relaxed)
     }
 
     /// how many functions and modules there is code for.
@@ -309,7 +361,16 @@ impl Library {
     /// the code that can run from address, bit 0 set for Thumb, in the
     /// executable or in a module that is loaded.
     fn lookup(&self, address: u32) -> Option<Code> {
-        let slot = &self.found[slot(address)];
+        let core = if crate::dual::any_active() { crate::dual::core() as usize } else { 0 };
+        // what was found before a module was placed may have moved or gone
+        let placings = self.placings.load(Ordering::Acquire);
+        if self.seen[core].load(Ordering::Relaxed) != placings {
+            for slot in self.found[core].iter() {
+                slot.set((u32::MAX, None));
+            }
+            self.seen[core].store(placings, Ordering::Relaxed);
+        }
+        let slot = &self.found[core][slot(address)];
         match slot.get() {
             (seen, code) if seen == address => code,
             _ => {
@@ -326,11 +387,10 @@ impl Library {
 
     /// tells the code of the module called name where the title loaded it,
     /// zero when it unloads it.
-    pub fn place(&mut self, name: &str, base: u32) {
+    pub fn place(&self, name: &str, base: u32) {
         let Some(index) = self.code.module_index(name) else { return };
         self.code.place(index, base);
-        // what was found before may have moved or gone
-        self.found = Library::nothing_found();
+        self.placings.fetch_add(1, Ordering::Release);
         if base != 0 {
             log::info!("recompiled code for {name} runs at 0x{base:08X}");
         }
@@ -374,9 +434,10 @@ impl Library {
             host: &HOST,
             user: std::ptr::null_mut(),
             fastmem,
+            exclusive_value: 0,
         };
         store(&system.cpu, &mut ctx);
-        let host_float_mode = float_mode(system.cpu.vfp.fpscr);
+        float_mode(system.cpu.vfp.fpscr);
         // everything the code reaches of the system goes through this one
         // pointer from here, until the run is over
         let system: *mut System = system;
@@ -384,6 +445,13 @@ impl Library {
             Machine { system, library: self, pending: None, cycles, budget, ran: 0, deadline, event, left: false, went_on: false };
         ctx.user = &mut machine as *mut Machine as *mut c_void;
 
+        // the other cores may have the system while the code runs, which
+        // reaches it only through the callbacks, under the lock
+        let lets_go = crate::dual::lets_go();
+        if lets_go {
+            // SAFETY: the system, out of the code's hands here
+            unsafe { crate::dual::release(&mut *system) };
+        }
         let stop = loop {
             if ctx.budget <= 0 {
                 break Stop::Left;
@@ -410,8 +478,11 @@ impl Library {
                 _ => {}
             }
         };
+        if lets_go {
+            // SAFETY: as above
+            unsafe { crate::dual::acquire(&mut *system) };
+        }
 
-        restore_float_mode(host_float_mode);
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
