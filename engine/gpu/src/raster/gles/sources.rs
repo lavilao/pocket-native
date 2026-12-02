@@ -712,9 +712,13 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if RENDERER.get().is_some_and(|renderer| affected_powervr(renderer)) {
         for unit in 0..3 {
             for (sampler, bit) in [("texture", unit), ("alpha", 24 + unit)] {
-                if constants[25] & (1 << bit) == 0 {
-                    out = out.replace(&format!("texture({sampler}{unit}, st{unit}, bias{unit})"), "vec4(0.0)");
-                }
+                let sample = format!("texture({sampler}{unit}, st{unit}, bias{unit})");
+                let replacement = if constants[25] & (1 << bit) == 0 {
+                    "vec4(0.0)".to_owned()
+                } else {
+                    format!("textureGrad({sampler}{unit}, st{unit}, dFdx(st{unit}) * exp2(bias{unit}), dFdy(st{unit}) * exp2(bias{unit}))")
+                };
+                out = out.replace(&sample, &replacement);
             }
         }
     }

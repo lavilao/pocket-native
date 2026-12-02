@@ -13,3 +13,4 @@
 - GLES now keeps the vertex translation when a linked program fails. Other programs sharing that vertex shader can still shade on the GPU instead of falling back to the CPU.
 - The ARMv7 release library built with the Android API 29 sysroot. The host GLES suite reported 119 passes, two failures, and three skips; the same two tests failed on the unchanged baseline (`separable_stages_put_together_validate` and `a_projected_texture_divides_by_set_0s_w`).
 - Direct MTP upload of the full ROM timed out. The replacement is being copied by the phone to the SD card’s Download folder. A test file confirmed that MTP can then move it into the app folder without retransmitting it.
+- The first patched APK still crashed at language selection with only one active sample, `texture(texture0, st0, bias0)`. The next shader revision uses explicit gradients scaled by the same LOD bias on this driver.
