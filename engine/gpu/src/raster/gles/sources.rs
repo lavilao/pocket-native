@@ -709,6 +709,15 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             out.push('\n');
         }
     }
+    if RENDERER.get().is_some_and(|renderer| affected_powervr(renderer)) {
+        for unit in 0..3 {
+            for (sampler, bit) in [("texture", unit), ("alpha", 24 + unit)] {
+                if constants[25] & (1 << bit) == 0 {
+                    out = out.replace(&format!("texture({sampler}{unit}, st{unit}, bias{unit})"), "vec4(0.0)");
+                }
+            }
+        }
+    }
     if crate::fast_with(crate::speedup::HALF) {
         // in fast mode the colors at half precision, which the GPU works
         // twice as fast as full, what places texels, depth and lights kept

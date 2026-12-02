@@ -8,3 +8,5 @@
 - An earlier crashed test left an empty save archive in the internal copy. A fresh test archive produced `/main` and opened it successfully on relaunch. The SD-card install had no save archive at the time of inspection.
 - The internal copy matches the trimmed build ROM byte for byte (`05420694…`). The SD ROM differs (`2d8eab2f…`), including three of the 102 blocks recorded during startup. The copies have identical shared fonts.
 - Disabling background shader compilation still caused the same `libusc.so` crash after the internal copy reached language selection. The test used an empty crash list and a separate program cache.
+- Separating shader stages also crashed during drawing. The existing trivial-fragment diagnostic held 30–31 FPS at full emulation speed, but discarded all textured materials. This points to fragment shader compilation and the software fallback as the crash and performance bottlenecks.
+- GLES now omits samples from disabled PICA samplers in the affected GE8320 driver’s specialized fragment source. USB file transfer can write to the SD game folder even though ADB cannot; the verified ROM is being staged alongside the original.
