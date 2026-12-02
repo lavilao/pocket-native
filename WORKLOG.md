@@ -10,3 +10,4 @@
 - Disabling background shader compilation still caused the same `libusc.so` crash after the internal copy reached language selection. The test used an empty crash list and a separate program cache.
 - Separating shader stages also crashed during drawing. The existing trivial-fragment diagnostic held 30–31 FPS at full emulation speed, but discarded all textured materials. This points to fragment shader compilation and the software fallback as the crash and performance bottlenecks.
 - GLES now omits samples from disabled PICA samplers in the affected GE8320 driver’s specialized fragment source. USB file transfer can write to the SD game folder even though ADB cannot; the verified ROM is being staged alongside the original.
+- GLES now keeps the vertex translation when a linked program fails. Other programs sharing that vertex shader can still shade on the GPU instead of falling back to the CPU.

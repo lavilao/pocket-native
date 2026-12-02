@@ -3168,13 +3168,6 @@ impl Gles {
                         }
                     }
                     self.inputs.remove(&key);
-                    if key.3 != 0 {
-                        for translation in self.translated.values_mut() {
-                            if *translation == Some(key.3) {
-                                *translation = None;
-                            }
-                        }
-                    }
                     self.compiler.as_mut().expect("the compiler is still there").failed.insert(key, error);
                 }
             }
@@ -4661,16 +4654,7 @@ impl Gles {
                     exact = false;
                     self.program(&generic_constants(&constants), writes_depth, &[], 0, true, None)?.ok_or("no generic program")?
                 }
-                Err(error) => {
-                    if vertex != 0 {
-                        for translation in self.translated.values_mut() {
-                            if *translation == Some(vertex) {
-                                *translation = None;
-                            }
-                        }
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             };
             if same {
                 let (_, last, last_program) = self.fragment.as_ref().expect("the last draw's");
