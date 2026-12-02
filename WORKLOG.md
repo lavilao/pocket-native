@@ -14,3 +14,5 @@
 - The ARMv7 release library built with the Android API 29 sysroot. The host GLES suite reported 119 passes, two failures, and three skips; the same two tests failed on the unchanged baseline (`separable_stages_put_together_validate` and `a_projected_texture_divides_by_set_0s_w`).
 - Direct MTP upload of the full ROM timed out. The replacement is being copied by the phone to the SD card’s Download folder. A test file confirmed that MTP can then move it into the app folder without retransmitting it.
 - The first patched APK still crashed at language selection with only one active sample, `texture(texture0, st0, bias0)`. The next shader revision uses explicit gradients scaled by the same LOD bias on this driver.
+- Explicit gradients, turning off ETC1/ETC1A4, turning off shader reuse, and turning off indexed draw ranges each reproduced the same crash. The unsuccessful shader rewrites were removed. The fix that retains vertex translations remains.
+- The resumed SD copy had the expected length but failed checksum verification and differed byte-for-byte from the internal ROM. It is still staged outside the install; the original SD ROM has not been replaced.
