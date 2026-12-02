@@ -6,3 +6,5 @@
 - With an internal-storage test copy, Android tombstones showed a SIGSEGV in the PowerVR GE8320 compiler (`libusc.so+0x16e24c`) during drawing. The recompiled ARM guest kept running before that crash.
 - The existing shader crash list let the internal copy reach language selection after multiple launches. The `stand-in` setting still led to software draws and about 2–3 FPS at that menu. The real-time GPU setting did not improve it.
 - An earlier crashed test left an empty save archive in the internal copy. A fresh test archive produced `/main` and opened it successfully on relaunch. The SD-card install had no save archive at the time of inspection.
+- The internal copy matches the trimmed build ROM byte for byte (`05420694…`). The SD ROM differs (`2d8eab2f…`), including three of the 102 blocks recorded during startup. The copies have identical shared fonts.
+- Disabling background shader compilation still caused the same `libusc.so` crash after the internal copy reached language selection. The test used an empty crash list and a separate program cache.
