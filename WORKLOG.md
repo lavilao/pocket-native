@@ -16,3 +16,5 @@
 - The first patched APK still crashed at language selection with only one active sample, `texture(texture0, st0, bias0)`. The next shader revision uses explicit gradients scaled by the same LOD bias on this driver.
 - Explicit gradients, turning off ETC1/ETC1A4, turning off shader reuse, and turning off indexed draw ranges each reproduced the same crash. The unsuccessful shader rewrites were removed. The fix that retains vertex translations remains.
 - The resumed SD copy had the expected length but failed checksum verification and differed byte-for-byte from the internal ROM. It is still staged outside the install; the original SD ROM has not been replaced.
+- A cold run with CPU vertex shading, prewarm disabled, and synchronous shaders still crashed in `libusc.so`. Setting `EnableDeferredShaderRecompile=0` in the game’s `powervr.ini` did not prevent the crash either.
+- Rewriting mismatched blocks in the staging copy returned `fsync: I/O error`. The original SD install was left untouched. Use internal storage for further testing with the verified game.
