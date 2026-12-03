@@ -5,7 +5,10 @@
 - A CI build (`ultra-sun-powervr-bias`) added texture probes: `ZAKURO_PVR_TEXTURE` rewrites the fetches (`no-bias` two-argument `texture()`, `literal-bias` a constant bias, `lod-zero` `textureLod` at 0), and `ZAKURO_FS_DEBUG=sample` draws every program with a one-sampler fragment (`out_color = texture(texture0, uv)`) over the game's own vertex stage.
 - The unpatched program crashed as before, 13 s in, at `libusc.so+0x16e24c`. `no-bias` ran 18 s at 100% speed past the language screen and then crashed on a fingerprint the earlier runs never hit: the LOD bias is not the trigger, and more than one program crashes this compiler.
 - `ZAKURO_FS_DEBUG=sample` did not crash at all: 75 programs compiled, 30 fps, deep into the game with the sound whole, the picture broken (each draw its unit-0 texture alone, no combiners). A single texture fetch compiles fine on UniFlex; the crash needs the fetch together with the rest of the big fragment stage.
-- Next: `ZAKURO_GENERIC_SHADERS=1` runs every draw on the one generic program, which holds the same tables, UBO and combiner constructs in a single shape. Its run says whether that shape survives the driver, and which part of the specialized shader to cut next.
+- `ZAKURO_GENERIC_SHADERS=1` and its unrolled stages crashed too, as did `ZAKURO_NO_IN_PLACE=1` and `ZAKURO_NO_ETC1A4=1`; `ZAKURO_FAST_OFF=half` (highp) went 223 programs and then crashed on one more. The probe build then took the stage apart: `one-fetch`, exactly one live sampler in the big fragment, still crashed, so it is not how many fetches there are.
+- **`ZAKURO_FS_DEBUG=no-discard` does not crash.** It removes only the alpha test's `discard`, leaving everything else: 55 programs, 30 fps, the save loaded and gameplay ran. The alpha test's `discard` is what UniFlex dies on.
+- Next: `if-compare` keeps the `discard` and writes the compare's `switch` as `if`s, the rewrite the engine already gives Adreno because it fails that switch. If it holds, the fix keeps transparency and can be automatic for this driver.
+- The game list now has a **Switches** button by each game: the fragment probe and texture fetch as radios, the rest as boxes, and a free KEY=VALUE field, written to the game's `data/launcher-env.txt` when it starts. The hand-written `data/env.txt` still wins where both name one.
 
 ## 2026-12-02
 
