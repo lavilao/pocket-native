@@ -464,8 +464,8 @@ public final class Launcher extends Activity {
      * shaders a phone's driver fails or crashes on can be drawn with less of
      * the stage, which says which part it cannot take.
      */
-    private static final String[] PROBE_LABELS = {"The fragment as generated", "One texture fetch", "No alpha samplers", "One sampler", "No discard", "Adreno's compare", "No combiners", "The one-sampler stand-in", "The trivial stand-in"};
-    private static final String[] PROBE_VALUES = {"", "one-fetch", "no-alpha", "one-sampler", "no-discard", "if-compare", "no-combiners", "sample", "trivial"};
+    private static final String[] PROBE_LABELS = {"The fragment as generated", "Inline alpha test", "Alpha test last", "One texture fetch", "No alpha samplers", "One sampler", "No discard", "Adreno's compare", "No combiners", "The one-sampler stand-in", "The trivial stand-in"};
+    private static final String[] PROBE_VALUES = {"", "discard-inline", "discard-late", "one-fetch", "no-alpha", "one-sampler", "no-discard", "if-compare", "no-combiners", "sample", "trivial"};
     /** how a texture fetch is written, ZAKURO_PVR_TEXTURE, on the affected PowerVR. */
     private static final String[] FETCH_LABELS = {"The fetch as generated", "Without the LOD bias", "A constant LOD bias", "textureLod at 0"};
     private static final String[] FETCH_VALUES = {"", "no-bias", "literal-bias", "lod-zero"};
