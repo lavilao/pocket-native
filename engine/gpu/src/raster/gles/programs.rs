@@ -290,19 +290,25 @@ fn game_id() -> Option<std::ffi::OsString> {
     std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from).and_then(|data| data.parent()?.file_name().map(|id| id.to_owned()))
 }
 
-/// whether this run is Pokémon Ultra Sun. The GE8320's UniFlex has been
-/// crashing in PVRUniFlexCompileToHw on the alpha test's `discard`; only
-/// this game gets the inline form that compiles, so every other title on
-/// the same driver keeps the program it had. Sun, Moon and Ultra Moon share
-/// the engine and can join once a report says so.
-pub(super) fn ultra_sun_with_the_discard_fault() -> bool {
-    game_id().is_some_and(|id| id == "00040000001B5000")
+/// whether this run is a game whose alpha test's `discard` the GE8320's
+/// UniFlex dies on in PVRUniFlexCompileToHw: Pokémon Ultra Sun and Rune
+/// Factory 4 so far. Only they get the inline form that compiles, so every
+/// other title on the same driver keeps the program it had. Tomodachi Life
+/// and Monster Hunter 4 Ultimate hit the same crash and can join once their
+/// runs are checked with the inline form carrying them.
+pub(super) fn game_with_the_discard_fault() -> bool {
+    game_id().is_some_and(|id| id == "00040000001B5000" || id == "0004000000766600")
 }
 
 /// whether this run is Rune Factory 4 on the PowerVR whose compiler died on
 /// it: "PowerVR Rogue GE8320 (OpenGL ES 3.2 build 1.13@5776728)" is what the
 /// Redmi 9 answers.
 pub(super) fn should_leave_out(renderer: &str) -> bool {
+    // the inline alpha test compiles the program that used to go to the CPU,
+    // so the game no longer loses its draws
+    if game_with_the_discard_fault() {
+        return false;
+    }
     if game_id().is_none_or(|id| id != "0004000000766600") {
         return false;
     }

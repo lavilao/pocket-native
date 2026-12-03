@@ -832,9 +832,9 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         let probe = powervr_fragment_probe();
         if !probe.is_empty() {
             powervr_fragment_probe_source(&mut out, probe, constants);
-        } else if super::programs::ultra_sun_with_the_discard_fault() {
+        } else if super::programs::game_with_the_discard_fault() {
             static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            NOTED.get_or_init(|| log::warn!("shaders: Ultra Sun on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
+            NOTED.get_or_init(|| log::warn!("shaders: this game on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
             powervr_fragment_probe_source(&mut out, "discard-inline", constants);
         }
     }
