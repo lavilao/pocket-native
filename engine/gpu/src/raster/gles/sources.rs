@@ -676,7 +676,7 @@ fn powervr_fragment_probe() -> &'static str {
 }
 
 /// takes the probe's part out of the generated source.
-fn powervr_fragment_probe_source(out: &mut String, mode: &str) {
+fn powervr_fragment_probe_source(out: &mut String, mode: &str, constants: &[u32; FRAGMENT_CONSTANTS]) {
     match mode {
         "one-sampler" => {
             // unit 1 and 2's color and alpha calls gone, unit 0's alpha kept
@@ -710,6 +710,36 @@ fn powervr_fragment_probe_source(out: &mut String, mode: &str) {
         }
         "if-compare" => {
             *out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
+        }
+        "discard-inline" | "discard-late" => {
+            // the test without compare()'s call and switch: the function is
+            // a specialization constant, so the one comparison is written
+            // out. late moves it past the fog, where nothing but the test's
+            // place changes
+            const BLOCK: &str = "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n";
+            let test = constants[27];
+            let function = (test >> 4) & 7;
+            let inline = if test & 1 == 0 || function == 1 {
+                String::new()
+            } else if function == 0 {
+                "    discard;\n".to_owned()
+            } else {
+                let op = match function {
+                    2 => "==",
+                    3 => "!=",
+                    4 => "<",
+                    5 => "<=",
+                    6 => ">",
+                    _ => ">=",
+                };
+                format!("    if (!(color.a {op} reference.x)) {{\n        discard;\n    }}\n")
+            };
+            *out = out.replace(BLOCK, "");
+            if mode == "discard-late" {
+                *out = out.replace("    out_color = written;", &format!("{inline}    out_color = written;"));
+            } else {
+                *out = out.replace("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;", &format!("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n{inline}"));
+            }
         }
         "no-combiners" => {
             *out = out
@@ -796,7 +826,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     // the PowerVR probes take their part out before the texture fetches are
     // rewritten, so one-sampler sees the fetches as generated
     if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
-        powervr_fragment_probe_source(&mut out, powervr_fragment_probe());
+        powervr_fragment_probe_source(&mut out, powervr_fragment_probe(), constants);
     }
     // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
     // fragment program that samples a texture: no-bias drops the draw's LOD
