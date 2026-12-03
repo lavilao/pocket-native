@@ -24,6 +24,10 @@ const SLOTS: usize = 64;
 static VIEWS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 /// how many unmapped pages the code touched.
 pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
+/// the guest address of the last page filled, for the stats line: whether
+/// the console's own page table has a mapping there tells a missing fastmem
+/// mapping from a guest read of memory it unmapped.
+pub static LAST_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// the fault handler there was before ours, for faults that are not ours.
 static mut PREVIOUS: Option<libc::sigaction> = None;
@@ -220,6 +224,7 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
             // subtracting, rather than adding to base, which on a 32-bit host
             // would wrap the view's end around the address space
             if base != 0 && address >= base && address - base < SPAN {
+                LAST_FAULT.store((address - base) as u32, Ordering::Relaxed);
                 let page = address & !0xFFF;
                 libc::mmap(
                     page as *mut libc::c_void,

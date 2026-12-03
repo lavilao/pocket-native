@@ -151,6 +151,14 @@ impl Memory {
     /// where the guest's address 0 is in the host's view of all of it, null
     /// without one.
     pub fn fastmem(&self) -> *mut u8 {
+        // ZAKURO_NO_FASTMEM: the interpreter for everything, for telling a
+        // fault in the recompiled code from one the guest makes anyway
+        if std::env::var_os("ZAKURO_NO_FASTMEM").is_some() {
+            if !FASTMEM_STATUS_LOGGED.swap(true, Ordering::Relaxed) {
+                log::warn!("fastmem: off by ZAKURO_NO_FASTMEM, the interpreter for everything");
+            }
+            return std::ptr::null_mut();
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let (Some(view), true) = (&self.view, self.phys.backing(FCRAM_PADDR, PAGE_SIZE).is_some()) {
             let base = view.base();

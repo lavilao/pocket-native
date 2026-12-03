@@ -369,6 +369,7 @@ pub fn run(mut args: Vec<String>) {
     let mut frame_number = 0u64;
     let (mut counted_transfers, mut counted_top, mut counted_bottom, mut counted_shown) = (0u64, 0u64, 0u64, 0u64);
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
+    let mut counted_faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
@@ -713,6 +714,21 @@ pub fn run(mut args: Vec<String>) {
             let _ = sound.send(audio);
         }
 
+        let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
+        if faults != counted_faults {
+            let guest = zakuro_core::memory::fastmem::LAST_FAULT.load(std::sync::atomic::Ordering::Relaxed);
+            match system.memory.mapping_at(guest) {
+                Some(mapping) => log::warn!(
+                    "fastmem: filled guest 0x{guest:08X}, the console maps 0x{:08X}+{:#X} to paddr 0x{:08X}, {:?}",
+                    mapping.base,
+                    mapping.size,
+                    mapping.paddr,
+                    mapping.state
+                ),
+                None => log::warn!("fastmem: filled guest 0x{guest:08X}, the console has no mapping there"),
+            }
+            counted_faults = faults;
+        }
         counted += 1;
         if counted == 300 {
             let speed = 300.0 / 60.0 / since.elapsed().as_secs_f64() * 100.0;

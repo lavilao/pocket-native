@@ -470,8 +470,8 @@ public final class Launcher extends Activity {
     private static final String[] FETCH_LABELS = {"The fetch as generated", "Without the LOD bias", "A constant LOD bias", "textureLod at 0"};
     private static final String[] FETCH_VALUES = {"", "no-bias", "literal-bias", "lod-zero"};
     /** the switches beside them, each one env line, none the menu in game already has. */
-    private static final String[] SWITCH_LABELS = {"Unrolled stand-ins", "One compiler thread", "No shader reuse"};
-    private static final String[] SWITCH_LINES = {"ZAKURO_UNROLLED_STAND_INS=1", "ZAKURO_COMPILERS=1", "ZAKURO_NO_SHADER_REUSE=1"};
+    private static final String[] SWITCH_LABELS = {"Unrolled stand-ins", "One compiler thread", "No shader reuse", "No fastmem, everything interpreted"};
+    private static final String[] SWITCH_LINES = {"ZAKURO_UNROLLED_STAND_INS=1", "ZAKURO_COMPILERS=1", "ZAKURO_NO_SHADER_REUSE=1", "ZAKURO_NO_FASTMEM=1"};
 
     /**
      * the switches for one game, a radio for the fragment stage and the
