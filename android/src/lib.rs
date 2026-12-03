@@ -195,6 +195,24 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
             let _ = std::fs::remove_file(&before);
         }
     }
+    // Mii Maker's resources, CFL_Res.dat, left in Download are copied beside
+    // the game once, where the shared Mii data archive looks for them. a
+    // card's app folder takes no writes from adb, but the app writes its own
+    let mii = folder.join("sysdata").join("CFL_Res.dat");
+    if !mii.is_file() {
+        let mut roots = Vec::new();
+        if let Some(volume) = folder.ancestors().nth(5) {
+            roots.push(volume.to_path_buf());
+        }
+        roots.push(PathBuf::from("/storage/emulated/0"));
+        for root in roots {
+            let source = root.join("Download").join("CFL_Res.dat");
+            if source.is_file() && std::fs::create_dir_all(folder.join("sysdata")).is_ok() && std::fs::copy(&source, &mii).is_ok() {
+                log::info!("Mii resources copied from {}", source.display());
+                break;
+            }
+        }
+    }
     std::env::set_var("ZAKURO_HINTS", hints);
     std::env::set_var("ZAKURO_SHADER_MANIFEST", data.join("shaders.txt"));
     std::env::set_var("ZAKURO_VERTEX_LIST", folder.join("vertex").join("vertex.txt"));
