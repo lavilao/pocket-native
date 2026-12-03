@@ -824,9 +824,19 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         }
     }
     // the PowerVR probes take their part out before the texture fetches are
-    // rewritten, so one-sampler sees the fetches as generated
+    // rewritten, so one-sampler sees the fetches as generated. With no probe
+    // named, Ultra Sun gets the one fix its driver needs: the alpha test's
+    // discard written inline, which UniFlex compiles where the block with
+    // compare() and its switch kills it
     if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
-        powervr_fragment_probe_source(&mut out, powervr_fragment_probe(), constants);
+        let probe = powervr_fragment_probe();
+        if !probe.is_empty() {
+            powervr_fragment_probe_source(&mut out, probe, constants);
+        } else if super::programs::ultra_sun_with_the_discard_fault() {
+            static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            NOTED.get_or_init(|| log::warn!("shaders: Ultra Sun on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
+            powervr_fragment_probe_source(&mut out, "discard-inline", constants);
+        }
     }
     // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
     // fragment program that samples a texture: no-bias drops the draw's LOD

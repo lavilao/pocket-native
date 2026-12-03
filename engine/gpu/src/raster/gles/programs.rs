@@ -284,12 +284,26 @@ pub(super) fn affected_powervr(renderer: &str) -> bool {
     renderer.contains("PowerVR Rogue GE8320") && renderer.contains("1.13@5776728")
 }
 
+/// the game's folder name, the title id it runs under, from ZAKURO_DATA,
+/// which is the game's own data directory.
+fn game_id() -> Option<std::ffi::OsString> {
+    std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from).and_then(|data| data.parent()?.file_name().map(|id| id.to_owned()))
+}
+
+/// whether this run is Pokémon Ultra Sun. The GE8320's UniFlex has been
+/// crashing in PVRUniFlexCompileToHw on the alpha test's `discard`; only
+/// this game gets the inline form that compiles, so every other title on
+/// the same driver keeps the program it had. Sun, Moon and Ultra Moon share
+/// the engine and can join once a report says so.
+pub(super) fn ultra_sun_with_the_discard_fault() -> bool {
+    game_id().is_some_and(|id| id == "00040000001B5000")
+}
+
 /// whether this run is Rune Factory 4 on the PowerVR whose compiler died on
 /// it: "PowerVR Rogue GE8320 (OpenGL ES 3.2 build 1.13@5776728)" is what the
 /// Redmi 9 answers.
 pub(super) fn should_leave_out(renderer: &str) -> bool {
-    let id = std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from).and_then(|data| data.parent()?.file_name().map(|id| id.to_owned()));
-    if id.is_none_or(|id| id != "0004000000766600") {
+    if game_id().is_none_or(|id| id != "0004000000766600") {
         return false;
     }
     if !affected_powervr(renderer) {
