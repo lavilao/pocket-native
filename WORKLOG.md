@@ -1,5 +1,12 @@
 # Pokémon Ultra Sun on Redmi 9A
 
+## 2026-12-03
+
+- A CI build (`ultra-sun-powervr-bias`) added texture probes: `ZAKURO_PVR_TEXTURE` rewrites the fetches (`no-bias` two-argument `texture()`, `literal-bias` a constant bias, `lod-zero` `textureLod` at 0), and `ZAKURO_FS_DEBUG=sample` draws every program with a one-sampler fragment (`out_color = texture(texture0, uv)`) over the game's own vertex stage.
+- The unpatched program crashed as before, 13 s in, at `libusc.so+0x16e24c`. `no-bias` ran 18 s at 100% speed past the language screen and then crashed on a fingerprint the earlier runs never hit: the LOD bias is not the trigger, and more than one program crashes this compiler.
+- `ZAKURO_FS_DEBUG=sample` did not crash at all: 75 programs compiled, 30 fps, deep into the game with the sound whole, the picture broken (each draw its unit-0 texture alone, no combiners). A single texture fetch compiles fine on UniFlex; the crash needs the fetch together with the rest of the big fragment stage.
+- Next: `ZAKURO_GENERIC_SHADERS=1` runs every draw on the one generic program, which holds the same tables, UBO and combiner constructs in a single shape. Its run says whether that shape survives the driver, and which part of the specialized shader to cut next.
+
 ## 2026-12-02
 
 - Reproduced the black screen on Pocket Native 0.6.5 (armeabi-v7a). The SD-card install completed emulated frames without producing either screen image.
