@@ -657,6 +657,73 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     out
 }
 
+/// which part of the big fragment stage this run takes out for the affected
+/// PowerVR, ZAKURO_FS_DEBUG, so that the run that finds the construct its
+/// compiler dies on can drop exactly that: one-sampler keeps only unit 0's
+/// color fetch, no-discard takes the alpha test's out, if-compare writes the
+/// alpha test's switch as Adreno's needs it, no-combiners leaves the fetches
+/// and the vertex color alone.
+fn powervr_fragment_probe() -> &'static str {
+    static PROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        let probe = std::env::var("ZAKURO_FS_DEBUG").unwrap_or_default().trim().to_owned();
+        match probe.as_str() {
+            "" | "trivial" | "sample" | "sample-bias" | "nolight" => {}
+            other => log::warn!("shaders: PowerVR fragment probe ZAKURO_FS_DEBUG={other}"),
+        }
+        probe
+    })
+}
+
+/// takes the probe's part out of the generated source.
+fn powervr_fragment_probe_source(out: &mut String, mode: &str) {
+    match mode {
+        "one-sampler" => {
+            // unit 1 and 2's color and alpha calls gone, unit 0's alpha kept
+            for unit in 1..3 {
+                for sampler in ["texture", "alpha"] {
+                    *out = out.replace(&format!("texture({sampler}{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
+                }
+            }
+        }
+        "one-fetch" => {
+            // one live sampler fetch in the whole stage: unit 0's color
+            for unit in 1..3 {
+                *out = out.replace(&format!("texture(texture{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
+            }
+            *out = out.replace("texture(alpha0, st0, bias0)", "vec4(0.0)");
+            for unit in 1..3 {
+                *out = out.replace(&format!("texture(alpha{unit}, st{unit}, bias{unit})"), "vec4(0.0)");
+            }
+        }
+        "no-alpha" => {
+            // the color fetches alone, the alpha samplers read as their color's
+            for unit in 0..3 {
+                *out = out.replace(&format!("vec4(t{unit}.rgb, texture(alpha{unit}, st{unit}, bias{unit}).r)"), &format!("t{unit}"));
+            }
+        }
+        "no-discard" => {
+            *out = out.replace(
+                "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n",
+                "",
+            );
+        }
+        "if-compare" => {
+            *out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
+        }
+        "no-combiners" => {
+            *out = out
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("combine_stage("))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push('\n');
+            *out = out.replace("    vec4 previous = primary;", "    vec4 previous = textures[0];");
+        }
+        _ => {}
+    }
+}
+
 /// how this run samples textures on the affected PowerVR, from
 /// ZAKURO_PVR_TEXTURE, empty for the program as generated.
 fn powervr_texture_mode() -> &'static str {
@@ -725,6 +792,11 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             out += &line.replace("set = 0, ", "").replace("precise ", "");
             out.push('\n');
         }
+    }
+    // the PowerVR probes take their part out before the texture fetches are
+    // rewritten, so one-sampler sees the fetches as generated
+    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
+        powervr_fragment_probe_source(&mut out, powervr_fragment_probe());
     }
     // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
     // fragment program that samples a texture: no-bias drops the draw's LOD
