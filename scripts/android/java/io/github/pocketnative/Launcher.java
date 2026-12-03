@@ -356,6 +356,10 @@ public final class Launcher extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(8), dp(12), dp(8));
             row.setMinimumHeight(dp(64));
+            // the Switches button takes touches of its own, but not the
+            // row's focus: with a focusable child the list stops handing the
+            // row's own taps to its item click listener, and no game opens
+            row.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
             ImageView icon = new ImageView(Launcher.this);
             Bitmap bitmap = BitmapFactory.decodeFile(new File(folder, "icon.png").getPath());
             if (bitmap != null) {
@@ -368,7 +372,10 @@ public final class Launcher extends Activity {
             text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
             text.setPadding(dp(16), 0, 0, 0);
             row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            row.addView(button("Switches", v -> switches(folder)), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            Button switches = button("Switches", v -> switches(folder));
+            switches.setFocusable(false);
+            switches.setFocusableInTouchMode(false);
+            row.addView(switches, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return row;
         }
     }
