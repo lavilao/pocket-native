@@ -212,6 +212,18 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     // compiled every shader again, the driver's compiler busy for minutes
     // and new effects late to show up
     std::env::set_var("XDG_CACHE_HOME", own.join("cache"));
+    // data/launcher-env.txt, KEY=VALUE a line, is the game's switches as the
+    // game list chose them, the fragment probes and the like. the hand
+    // written data/env.txt comes after it and wins where both name one
+    let mut from_launcher = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(data.join("launcher-env.txt")) {
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            if let Some((name, value)) = line.split_once('=') {
+                std::env::set_var(name.trim(), value.trim());
+                from_launcher.push(format!("{}={}", name.trim(), value.trim()));
+            }
+        }
+    }
     // data/env.txt, NAME=value a line, sets the switches a shell would, for
     // trying one without a new build: ZAKURO_HOST_PROFILE=1800,600 and the like
     let env = data.join("env.txt");
@@ -231,7 +243,13 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
                 taken.push(format!("{}={}", name.trim(), value.trim()));
             }
         }
-        std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from data/env.txt: {}", taken.join(", ")));
+        let mut note = format!("switches from data/env.txt: {}", taken.join(", "));
+        if !from_launcher.is_empty() {
+            note.push_str(&format!("; the game list's: {}", from_launcher.join(", ")));
+        }
+        std::env::set_var("POCKET_NATIVE_NOTE", note);
+    } else if !from_launcher.is_empty() {
+        std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from the game list: {}", from_launcher.join(", ")));
     }
 }
 

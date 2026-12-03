@@ -29,6 +29,7 @@ import android.os.ResultReceiver;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
@@ -37,6 +38,9 @@ import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -363,7 +367,8 @@ public final class Launcher extends Activity {
             text.setTextColor(Color.WHITE);
             text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
             text.setPadding(dp(16), 0, 0, 0);
-            row.addView(text);
+            row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            row.addView(button("Switches", v -> switches(folder)), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return row;
         }
     }
@@ -415,6 +420,9 @@ public final class Launcher extends Activity {
      * game before is cleared, else the one held in the background comes back.
      */
     private void start(File folder, boolean fresh) {
+        if (!writeSwitches(folder)) {
+            Toast.makeText(this, "Could not write " + new File(new File(folder, "data"), "launcher-env.txt"), Toast.LENGTH_LONG).show();
+        }
         Intent intent = new Intent(this, Game.class);
         intent.putExtra("game", folder.getAbsolutePath());
         intent.putExtra("orientation", prefs().getString("orientation", "auto"));
@@ -440,6 +448,154 @@ public final class Launcher extends Activity {
             }
             runOnUiThread(() -> start(folder, true));
         }).start();
+    }
+
+    // ---- a game's switches
+
+    /**
+     * the fragment stage a game's programs draw with, ZAKURO_FS_DEBUG: the
+     * shaders a phone's driver fails or crashes on can be drawn with less of
+     * the stage, which says which part it cannot take.
+     */
+    private static final String[] PROBE_LABELS = {"The fragment as generated", "One texture fetch", "No alpha samplers", "One sampler", "No discard", "Adreno's compare", "No combiners", "The one-sampler stand-in", "The trivial stand-in"};
+    private static final String[] PROBE_VALUES = {"", "one-fetch", "no-alpha", "one-sampler", "no-discard", "if-compare", "no-combiners", "sample", "trivial"};
+    /** how a texture fetch is written, ZAKURO_PVR_TEXTURE, on the affected PowerVR. */
+    private static final String[] FETCH_LABELS = {"The fetch as generated", "Without the LOD bias", "A constant LOD bias", "textureLod at 0"};
+    private static final String[] FETCH_VALUES = {"", "no-bias", "literal-bias", "lod-zero"};
+    /** the switches beside them, each one env line, none the menu in game already has. */
+    private static final String[] SWITCH_LABELS = {"Unrolled stand-ins", "One compiler thread", "No shader reuse"};
+    private static final String[] SWITCH_LINES = {"ZAKURO_UNROLLED_STAND_INS=1", "ZAKURO_COMPILERS=1", "ZAKURO_NO_SHADER_REUSE=1"};
+
+    /**
+     * the switches for one game, a radio for the fragment stage and the
+     * texture fetch, a box for the rest, and a line for anything further.
+     * They go into the game's data/launcher-env.txt when the game starts,
+     * and the menu in game's own settings keep where they do not reach.
+     */
+    private void switches(File folder) {
+        String id = folder.getName();
+        SharedPreferences prefs = prefs();
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(8));
+        box.addView(heading("Fragment stage"));
+        RadioGroup probeGroup = new RadioGroup(this);
+        String probe = prefs.getString("probe_" + id, "");
+        int probeChosen = 0;
+        for (int i = 0; i < PROBE_VALUES.length; i++) {
+            if (PROBE_VALUES[i].equals(probe)) {
+                probeChosen = i;
+            }
+            RadioButton button = new RadioButton(this);
+            button.setText(PROBE_LABELS[i]);
+            button.setId(i + 1);
+            probeGroup.addView(button);
+        }
+        probeGroup.check(probeChosen + 1);
+        box.addView(probeGroup);
+        box.addView(heading("Texture fetch, the PowerVR's"));
+        RadioGroup fetchGroup = new RadioGroup(this);
+        String fetch = prefs.getString("fetch_" + id, "");
+        int fetchChosen = 0;
+        for (int i = 0; i < FETCH_VALUES.length; i++) {
+            if (FETCH_VALUES[i].equals(fetch)) {
+                fetchChosen = i;
+            }
+            RadioButton button = new RadioButton(this);
+            button.setText(FETCH_LABELS[i]);
+            button.setId(i + 1);
+            fetchGroup.addView(button);
+        }
+        fetchGroup.check(fetchChosen + 1);
+        box.addView(fetchGroup);
+        box.addView(heading("Beside them"));
+        CheckBox[] boxes = new CheckBox[SWITCH_LINES.length];
+        for (int i = 0; i < SWITCH_LINES.length; i++) {
+            CheckBox check = new CheckBox(this);
+            check.setText(SWITCH_LABELS[i]);
+            check.setChecked(prefs.getBoolean("switch_" + id + "_" + i, false));
+            boxes[i] = check;
+            box.addView(check);
+        }
+        box.addView(heading("Anything further"));
+        EditText extra = new EditText(this);
+        extra.setHint("KEY=VALUE, one a line");
+        extra.setText(prefs.getString("extra_" + id, ""));
+        extra.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        extra.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        extra.setSingleLine(false);
+        box.addView(extra);
+        scroll.addView(box);
+        new AlertDialog.Builder(this)
+                .setTitle("Switches: " + name(folder))
+                .setView(scroll)
+                .setPositiveButton("Save", (dialog, which) -> {
+                    SharedPreferences.Editor editor = prefs.edit();
+                    editor.putString("probe_" + id, PROBE_VALUES[Math.max(0, probeGroup.getCheckedRadioButtonId() - 1)]);
+                    editor.putString("fetch_" + id, FETCH_VALUES[Math.max(0, fetchGroup.getCheckedRadioButtonId() - 1)]);
+                    editor.putString("extra_" + id, extra.getText().toString());
+                    for (int i = 0; i < boxes.length; i++) {
+                        editor.putBoolean("switch_" + id + "_" + i, boxes[i].isChecked());
+                    }
+                    editor.apply();
+                    writeSwitches(folder);
+                })
+                .setNeutralButton("Reset", (dialog, which) -> {
+                    SharedPreferences.Editor editor = prefs.edit();
+                    editor.remove("probe_" + id).remove("fetch_" + id).remove("extra_" + id);
+                    for (int i = 0; i < SWITCH_LINES.length; i++) {
+                        editor.remove("switch_" + id + "_" + i);
+                    }
+                    editor.apply();
+                    writeSwitches(folder);
+                    Toast.makeText(this, "Switches reset", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** the switches' env file for one game, an empty one when none are chosen. */
+    private boolean writeSwitches(File folder) {
+        String id = folder.getName();
+        SharedPreferences prefs = prefs();
+        StringBuilder text = new StringBuilder("# the game list's switches for this game, KEY=VALUE a line\n");
+        String probe = prefs.getString("probe_" + id, "");
+        if (!probe.isEmpty()) {
+            text.append("ZAKURO_FS_DEBUG=").append(probe).append('\n');
+        }
+        String fetch = prefs.getString("fetch_" + id, "");
+        if (!fetch.isEmpty()) {
+            text.append("ZAKURO_PVR_TEXTURE=").append(fetch).append('\n');
+        }
+        for (int i = 0; i < SWITCH_LINES.length; i++) {
+            if (prefs.getBoolean("switch_" + id + "_" + i, false)) {
+                text.append(SWITCH_LINES[i]).append('\n');
+            }
+        }
+        String extra = prefs.getString("extra_" + id, "").trim();
+        if (!extra.isEmpty()) {
+            text.append(extra).append('\n');
+        }
+        File data = new File(folder, "data");
+        if (!data.isDirectory() && !data.mkdirs()) {
+            return false;
+        }
+        try (FileOutputStream out = new FileOutputStream(new File(data, "launcher-env.txt"))) {
+            out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private TextView heading(String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextColor(0xFFCCCCCC);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        view.setPadding(0, dp(12), 0, dp(4));
+        return view;
     }
 
     // ---- adding a game
