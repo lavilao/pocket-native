@@ -3037,10 +3037,18 @@ impl Gles {
         if debug == "nolight" {
             debug_constants[26] = 0;
         }
-        let fragment = if debug == "trivial" {
-            "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); }\n".to_owned()
-        } else {
-            fragment_source(&debug_constants, writes_depth, lighting)
+        static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if !debug.is_empty() {
+            NOTED.get_or_init(|| log::warn!("fragment probe: ZAKURO_FS_DEBUG={debug}"));
+        }
+        let fragment = match debug.as_str() {
+            "trivial" => "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); }\n".to_owned(),
+            // the one sampler the failing programs use, with the same vertex
+            // stage: whether a texture fetch at all, or its LOD bias, is what
+            // the driver's compiler dies on
+            "sample" => "#version 310 es\nprecision highp float;\nuniform highp sampler2D texture0;\nlayout(location = 1) in vec4 in_texcoords01;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = texture(texture0, in_texcoords01.xy); }\n".to_owned(),
+            "sample-bias" => "#version 310 es\nprecision highp float;\nuniform highp sampler2D texture0;\nlayout(location = 1) in vec4 in_texcoords01;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = texture(texture0, in_texcoords01.xy, 0.0); }\n".to_owned(),
+            _ => fragment_source(&debug_constants, writes_depth, lighting),
         };
         let vertex_source = match vertex {
             0 => VERTEX_SOURCE.to_owned(),

@@ -657,6 +657,23 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     out
 }
 
+/// how this run samples textures on the affected PowerVR, from
+/// ZAKURO_PVR_TEXTURE, empty for the program as generated.
+fn powervr_texture_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let mode = std::env::var("ZAKURO_PVR_TEXTURE").unwrap_or_default().trim().to_owned();
+        match mode.as_str() {
+            "" => {}
+            "no-bias" => log::warn!("shaders: PowerVR texture fetches without the LOD bias (ZAKURO_PVR_TEXTURE=no-bias)"),
+            "literal-bias" => log::warn!("shaders: PowerVR texture fetches with a constant LOD bias (ZAKURO_PVR_TEXTURE=literal-bias)"),
+            "lod-zero" => log::warn!("shaders: PowerVR texture fetches through textureLod at 0 (ZAKURO_PVR_TEXTURE=lod-zero)"),
+            other => log::warn!("shaders: ZAKURO_PVR_TEXTURE={other} is not no-bias, literal-bias or lod-zero, keeping the bias"),
+        }
+        mode
+    })
+}
+
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
     // the generic program stands in while a draw's own compiles, and with
     // every switch live it is the worst case a driver is asked for:
@@ -707,6 +724,27 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         } else {
             out += &line.replace("set = 0, ", "").replace("precise ", "");
             out.push('\n');
+        }
+    }
+    // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
+    // fragment program that samples a texture: no-bias drops the draw's LOD
+    // bias and calls the two-argument texture(), literal-bias keeps the
+    // three-argument form with a constant, lod-zero uses textureLod at 0.
+    // anything else keeps the generated program as it was, the comparison
+    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
+        let mode = powervr_texture_mode();
+        if matches!(mode, "no-bias" | "literal-bias" | "lod-zero") {
+            for unit in 0..3 {
+                for sampler in ["texture", "alpha"] {
+                    let from = format!("texture({sampler}{unit}, st{unit}, bias{unit})");
+                    let to = match mode {
+                        "no-bias" => format!("texture({sampler}{unit}, st{unit})"),
+                        "literal-bias" => format!("texture({sampler}{unit}, st{unit}, 0.25)"),
+                        _ => format!("textureLod({sampler}{unit}, st{unit}, 0.0)"),
+                    };
+                    out = out.replace(&from, &to);
+                }
+            }
         }
     }
     if crate::fast_with(crate::speedup::HALF) {

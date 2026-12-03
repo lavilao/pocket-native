@@ -277,6 +277,13 @@ pub(super) fn known_bad(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: boo
     writes_depth && lighting.is_empty() && constants == &RF4_POWER_VR_CONSTANTS
 }
 
+/// the PowerVR whose UniFlex compiler the Redmi 9 answers with, the GE8320's
+/// driver 1.13@5776728: a program with a texture fetch in its fragment stage
+/// takes the whole process down in PVRUniFlexCompileToHw.
+pub(super) fn affected_powervr(renderer: &str) -> bool {
+    renderer.contains("PowerVR Rogue GE8320") && renderer.contains("1.13@5776728")
+}
+
 /// whether this run is Rune Factory 4 on the PowerVR whose compiler died on
 /// it: "PowerVR Rogue GE8320 (OpenGL ES 3.2 build 1.13@5776728)" is what the
 /// Redmi 9 answers.
@@ -285,7 +292,7 @@ pub(super) fn should_leave_out(renderer: &str) -> bool {
     if id.is_none_or(|id| id != "0004000000766600") {
         return false;
     }
-    if !(renderer.contains("PowerVR Rogue GE8320") && renderer.contains("1.13@5776728")) {
+    if !affected_powervr(renderer) {
         return false;
     }
     log::warn!("shaders: Rune Factory 4's program that crashes this PowerVR's compiler is left out, its draws go to the CPU");
