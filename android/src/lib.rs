@@ -200,13 +200,21 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     // card's app folder takes no writes from adb, but the app writes its own
     let mii = folder.join("sysdata").join("CFL_Res.dat");
     if !mii.is_file() {
-        let mut roots = Vec::new();
-        if let Some(volume) = folder.ancestors().nth(5) {
-            roots.push(volume.to_path_buf());
+        // the app's own files directory on the game's volume, then the one on
+        // the internal volume for a game on a card, then Download, which a
+        // build without all-files access may not open
+        let mut sources = Vec::new();
+        if let Some(files) = folder.ancestors().nth(2) {
+            sources.push(files.join("CFL_Res.dat"));
         }
-        roots.push(PathBuf::from("/storage/emulated/0"));
-        for root in roots {
-            let source = root.join("Download").join("CFL_Res.dat");
+        if let Some(package) = own.parent().and_then(|path| path.file_name()) {
+            sources.push(PathBuf::from("/storage/emulated/0/Android/data").join(package).join("files").join("CFL_Res.dat"));
+        }
+        if let Some(volume) = folder.ancestors().nth(5) {
+            sources.push(volume.join("Download").join("CFL_Res.dat"));
+        }
+        sources.push(PathBuf::from("/storage/emulated/0/Download/CFL_Res.dat"));
+        for source in sources {
             if source.is_file() && std::fs::create_dir_all(folder.join("sysdata")).is_ok() && std::fs::copy(&source, &mii).is_ok() {
                 log::info!("Mii resources copied from {}", source.display());
                 break;
