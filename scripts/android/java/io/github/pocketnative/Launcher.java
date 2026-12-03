@@ -64,6 +64,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -356,8 +357,8 @@ public final class Launcher extends Activity {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(12), dp(8), dp(12), dp(8));
             row.setMinimumHeight(dp(64));
-            // the Switches button takes touches of its own, but not the
-            // row's focus: with a focusable child the list stops handing the
+            // the buttons take touches of their own, but not the row's
+            // focus: with a focusable child the list stops handing the
             // row's own taps to its item click listener, and no game opens
             row.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
             ImageView icon = new ImageView(Launcher.this);
@@ -372,6 +373,12 @@ public final class Launcher extends Activity {
             text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
             text.setPadding(dp(16), 0, 0, 0);
             row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            Button export = button("Export saves", v -> exportSaves(folder));
+            export.setFocusable(false);
+            export.setFocusableInTouchMode(false);
+            LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            exportParams.setMargins(0, 0, dp(8), 0);
+            row.addView(export, exportParams);
             Button switches = button("Switches", v -> switches(folder));
             switches.setFocusable(false);
             switches.setFocusableInTouchMode(false);
@@ -1729,6 +1736,131 @@ public final class Launcher extends Activity {
             String shown = said;
             runOnUiThread(() -> Toast.makeText(this, shown, Toast.LENGTH_LONG).show());
         }).start();
+    }
+
+    /**
+     * a game's save files, its data/user folder, packed into a zip in
+     * Downloads: to keep before uninstalling the app, or to move to another
+     * device. The game's code and ROM stay where they are.
+     */
+    private void exportSaves(File folder) {
+        if (gameProcess() != 0) {
+            new AlertDialog.Builder(this)
+                    .setMessage("Quit the game first, so its saves are complete, then export them.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+        inBackground("Exporting saves", progress -> writeSaves(folder, progress));
+    }
+
+    private String writeSaves(File folder, Progress progress) throws IOException {
+        File saves = new File(folder, "data/user");
+        if (!saves.isDirectory()) {
+            return "No saves for " + name(folder) + " yet: play it first";
+        }
+        long total = size(saves);
+        String display = fileName(name(folder)) + " saves.zip";
+        StringBuilder list = new StringBuilder("Pocket Native save files for " + name(folder) + " (" + folder.getName() + ")\n\nCopy these folders back into the game's data/user folder to restore them.\n\n");
+        // straight into Downloads, hidden until it is all there
+        android.content.ContentResolver resolver = getContentResolver();
+        Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        try {
+            resolver.delete(downloads, android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[] {display});
+        } catch (SecurityException ignored) {
+            // one an earlier install left, which stays beside the new one
+        }
+        android.content.ContentValues values = new android.content.ContentValues();
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, display);
+        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri copy = resolver.insert(downloads, values);
+        if (copy == null) {
+            throw new IOException("Downloads took no new file");
+        }
+        long done = 0;
+        long[] shown = {0};
+        progress.at("Packing the saves...", 0, total);
+        try {
+            try (OutputStream raw = resolver.openOutputStream(copy)) {
+                if (raw == null) {
+                    throw new IOException("could not open the copy in Downloads");
+                }
+                try (ZipOutputStream out = new ZipOutputStream(new java.io.BufferedOutputStream(raw))) {
+                    done = pack(out, saves, "", done, total, shown, progress);
+                    out.putNextEntry(new ZipEntry("saves.txt"));
+                    out.write(list.toString().getBytes(StandardCharsets.UTF_8));
+                    out.closeEntry();
+                }
+            }
+            values.clear();
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(copy, values, null, null);
+        } catch (IOException | RuntimeException error) {
+            resolver.delete(copy, null, null);
+            if (error instanceof IOException) {
+                throw (IOException) error;
+            }
+            throw new IOException("could not write the saves to Downloads", error);
+        }
+        // the name Downloads gave it, which is another when one was there
+        String saved = display;
+        try (Cursor cursor = resolver.query(copy, new String[] {android.provider.MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                saved = cursor.getString(0);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return "Exported " + name(folder) + "'s saves to Downloads as " + saved;
+    }
+
+    /** how many bytes are in a file or folder. */
+    private static long size(File file) {
+        File[] inside = file.listFiles();
+        if (inside == null) {
+            return file.length();
+        }
+        long total = 0;
+        for (File child : inside) {
+            total += size(child);
+        }
+        return total;
+    }
+
+    /** a game's name as a file name, without what a file system won't take. */
+    private static String fileName(String name) {
+        String clean = name.replaceAll("[\\\\/:*?\"<>|]", " ").replaceAll("\\s+", " ").trim();
+        return clean.isEmpty() ? "game" : clean;
+    }
+
+    /** a file or folder into the zip, its files under path, the bytes done so far and what was last shown. */
+    private static long pack(ZipOutputStream out, File file, String path, long done, long total, long[] shown, Progress progress) throws IOException {
+        File[] inside = file.listFiles();
+        if (inside != null) {
+            if (!path.isEmpty()) {
+                out.putNextEntry(new ZipEntry(path));
+                out.closeEntry();
+            }
+            for (File child : inside) {
+                done = pack(out, child, path + child.getName() + (child.isDirectory() ? "/" : ""), done, total, shown, progress);
+            }
+            return done;
+        }
+        try (InputStream in = new FileInputStream(file)) {
+            out.putNextEntry(new ZipEntry(path));
+            byte[] buffer = new byte[1 << 20];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+                done += read;
+                if (done - shown[0] >= (1 << 20)) {
+                    shown[0] = done;
+                    progress.at("Exporting saves", done, total);
+                }
+            }
+            out.closeEntry();
+        }
+        return done;
     }
 
     private interface Pick {

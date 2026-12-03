@@ -202,8 +202,9 @@ The app keeps its own copy of each game, so you can delete the one in
 the original location afterwards.
 
 Uninstalling the app deletes the games and saves it holds, Android
-removes an app's folder along with it. To update, install a newer
-`.apk` over the old one instead.
+removes an app's folder along with it. Use the **Export saves** button
+beside a game first to keep its saves. To update, install a newer `.apk`
+over the old one instead.
 
 ## 4. Play
 
@@ -242,6 +243,9 @@ you touch the screen.
   and on a handheld with two screens (AYN Thor, RG DS) whether the
   bottom screen goes on the second one. **Copy game logs to Downloads**
   is there too, for reports.
+- **Export saves** beside a game packs that game's save files into a zip
+  in Downloads, to keep or move to another device. The game itself stays
+  where it is.
 - Long-press a game to put it on your home screen, with launchers that
   take shortcuts.
 
