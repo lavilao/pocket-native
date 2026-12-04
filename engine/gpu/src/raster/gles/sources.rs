@@ -825,9 +825,9 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     }
     // the PowerVR probes take their part out before the texture fetches are
     // rewritten, so one-sampler sees the fetches as generated. With no probe
-    // named, Ultra Sun gets the one fix its driver needs: the alpha test's
-    // discard written inline, which UniFlex compiles where the block with
-    // compare() and its switch kills it
+    // named, a game the driver's compiler crashes on gets the one fix it
+    // needs: the alpha test's discard written inline, which UniFlex compiles
+    // where the block with compare() and its switch kills it
     if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
         let probe = powervr_fragment_probe();
         if !probe.is_empty() {

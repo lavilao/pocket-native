@@ -65,3 +65,25 @@ Redmi 9A, Android 11, PowerVR Rogue GE8320, driver `1.13@5776728`.
 - `CFL_Res.dat` is staged in the app's files directory; the copy runs on the
   next start.
 - Branch: `ultra-sun-powervr-bias` (CI 32-bit artifact).
+
+## 2026-12-04
+
+### The crash is the discard, so Tomodachi gets the inline form itself
+
+- `adb logcat -b crash` on the Redmi 9A holds the same tombstone Tomodachi
+  produced on its first launch: `signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)`
+  in thread `gles`, `#00 pc 0016e24c /vendor/lib/libusc.so`, then
+  `PVRUniFlexCompileToHw+105608` from `libGLESv2_mtk.so`. The driver's own
+  shader compiler takes the process down, so no run can recover from it.
+- That is the alpha test's `discard` block (`compare()` drawn as a switch) in
+  the big fragment program, the construct `WORKLOG-pokemon.md` isolated: the
+  inline form of the same test compiles. Tomodachi only ran because the game
+  list's switch wrote `ZAKURO_FS_DEBUG=discard-inline` for it.
+- The automatic form was gated to Ultra Sun and Rune Factory 4, so a
+  Tomodachi folder without that switch still crashed. Its runs with the
+  switch carried the save and held 30 fps, which is what the gate asks
+  before a title joins: `game_with_the_discard_fault` now names
+  `000400000008C300` too, and the inline alpha test is applied on the GE8320
+  driver `1.13@5776728` without any switch set.
+- Monster Hunter 4 Ultimate (`0004000000126300`) hits the same crash and stays
+  out until its runs are checked with the inline form.

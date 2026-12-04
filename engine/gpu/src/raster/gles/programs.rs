@@ -291,13 +291,14 @@ fn game_id() -> Option<std::ffi::OsString> {
 }
 
 /// whether this run is a game whose alpha test's `discard` the GE8320's
-/// UniFlex dies on in PVRUniFlexCompileToHw: Pokémon Ultra Sun and Rune
-/// Factory 4 so far. Only they get the inline form that compiles, so every
-/// other title on the same driver keeps the program it had. Tomodachi Life
-/// and Monster Hunter 4 Ultimate hit the same crash and can join once their
-/// runs are checked with the inline form carrying them.
+/// UniFlex dies on in PVRUniFlexCompileToHw: Pokémon Ultra Sun, Rune Factory 4
+/// and Tomodachi Life so far. Only they get the inline form that compiles, so
+/// every other title on the same driver keeps the program it had. Tomodachi
+/// Life's runs, carried by the inline form as the game list's switch, load the
+/// save and hold 30 fps. Monster Hunter 4 Ultimate hits the same crash and can
+/// join once its runs are checked the same way.
 pub(super) fn game_with_the_discard_fault() -> bool {
-    game_id().is_some_and(|id| id == "00040000001B5000" || id == "0004000000766600")
+    game_id().is_some_and(|id| id == "00040000001B5000" || id == "0004000000766600" || id == "000400000008C300")
 }
 
 /// whether this run is Rune Factory 4 on the PowerVR whose compiler died on
