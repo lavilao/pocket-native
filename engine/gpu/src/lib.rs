@@ -74,7 +74,7 @@ struct Twins {
     off: bool,
     seen: bool,
     /// twin_ahead's lists, kept from draw to draw rather than made for each
-    scratch: (Vec<(usize, u32)>, Vec<u32>),
+    scratch: (Vec<(usize, u32)>, Vec<u32>, Vec<u16>),
 }
 
 fn overlap(a: Span, b: Span) -> bool {
@@ -1310,10 +1310,15 @@ impl Gpu {
 
     /// the buffers the next draw goes to, when the commands up to it change
     /// nothing else: the same draw into other buffers.
-    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words): &mut (Vec<(usize, u32)>, Vec<u32>)) -> Option<[Span; 2]> {
+    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words, places): &mut (Vec<(usize, u32)>, Vec<u32>, Vec<u16>)) -> Option<[Span; 2]> {
         let mut buffers = (self.internal[REG_COLOR_BUFFER_ADDRESS], self.internal[REG_DEPTH_BUFFER_ADDRESS]);
         // what plain registers hold by the next draw, which must be what
-        // they hold now, a register set and set back changing nothing
+        // they hold now, a register set and set back changing nothing; where
+        // each is in plain, one past
+        places.resize(INTERNAL_REGISTER_WORDS, 0);
+        for &(register, _) in plain.iter() {
+            places[register] = 0;
+        }
         plain.clear();
         uniform_words.clear();
         let mut uniforms: Option<u32> = None;
@@ -1362,9 +1367,12 @@ impl Gpu {
                             return None;
                         }
                     }
-                    _ => match plain.iter_mut().find(|(at, _)| *at == register) {
-                        Some((_, held)) => *held = written(*held),
-                        None => plain.push((register, written(self.internal[register]))),
+                    _ => match places[register] {
+                        0 => {
+                            plain.push((register, written(self.internal[register])));
+                            places[register] = plain.len() as u16;
+                        }
+                        place => plain[place as usize - 1].1 = written(plain[place as usize - 1].1),
                     },
                 }
             }
@@ -1446,16 +1454,17 @@ impl Gpu {
         if !fast() || !self.skip_bottom || self.both_screens {
             return;
         }
-        let step = |hash: u64, word: u32| (hash.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        let (blocks, rest) = words.as_chunks::<4>();
+        // two words a step
+        let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (blocks, rest) = words.as_chunks::<8>();
         let mut lanes = [self.picture_hash, 1, 2, 3];
         for block in blocks {
-            for (lane, &word) in lanes.iter_mut().zip(block) {
-                *lane = step(*lane, word);
+            for (lane, &[low, high]) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+                *lane = step(*lane, low as u64 | (high as u64) << 32);
             }
         }
-        let hash = lanes.into_iter().fold(0, |hash, lane| step(hash, lane as u32) ^ lane);
-        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word));
+        let hash = lanes.into_iter().fold(0, step);
+        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word as u64));
     }
 
     /// the screen and the buffer of it a range of memory overlaps most, of
@@ -1698,7 +1707,28 @@ impl Gpu {
         self.internal[register] = new;
         self.resources.fragment_state += (new != old && FRAGMENT[register]) as u64;
         if ACTS[register] {
-            self.act(memory, renderer, register, new);
+            // the vertex shader's registers, written the most, away from
+            // act's long prologue
+            match register.wrapping_sub(REG_VS_BLOCK) {
+                offset @ 0..=VS_BLOCK_LAST => self.configure_vertex_shader(offset, new),
+                _ => self.act(memory, renderer, register, new),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn configure_vertex_shader(&mut self, offset: usize, new: u32) {
+        configure_shader(&mut self.vertex_shader, offset, new);
+        // the geometry shader unit takes the vertex shader's program
+        // and descriptors as well, unless the title configures it on
+        // its own.
+        let program = matches!(
+            offset,
+            SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
+                | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
+        );
+        if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
+            configure_shader(&mut self.geometry_shader, offset, new);
         }
     }
 
@@ -1772,21 +1802,6 @@ impl Gpu {
             REG_GS_BLOCK..=REG_GS_BLOCK_END => {
                 configure_shader(&mut self.geometry_shader, register - REG_GS_BLOCK, new);
             }
-            REG_VS_BLOCK..=REG_VS_BLOCK_END => {
-                let offset = register - REG_VS_BLOCK;
-                configure_shader(&mut self.vertex_shader, offset, new);
-                // the geometry shader unit takes the vertex shader's program
-                // and descriptors as well, unless the title configures it on
-                // its own.
-                let program = matches!(
-                    offset,
-                    SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
-                        | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
-                );
-                if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
-                    configure_shader(&mut self.geometry_shader, offset, new);
-                }
-            }
             _ => {}
         }
     }
@@ -1849,6 +1864,8 @@ const ACTS: [bool; INTERNAL_REGISTER_WORDS] = {
     }
     acts
 };
+
+const VS_BLOCK_LAST: usize = REG_VS_BLOCK_END - REG_VS_BLOCK;
 
 /// applies a write to one of a shader unit's configuration registers.
 fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {

@@ -125,9 +125,10 @@ pub fn gamepad() -> Option<(String, String)> {
 /// the pad in /proc/bus/input/devices' text, its event device and name.
 fn pad_among(devices: &str) -> Option<(String, String)> {
     // muOS hides the pad it reads behind its own, so that one goes first, and
-    // a pad's keyboard half, ROCKNIX's "OSH PB Controller Keyboard", last
+    // a pad's keyboard and mouse halves, ROCKNIX's "OSH PB Controller
+    // Keyboard" and "Mouse", last
     let mut blocks: Vec<&str> = devices.split("\n\n").collect();
-    blocks.sort_by_key(|block| (!block.contains("N: Name=\"muOS-Keys\""), block.lines().any(|line| line.starts_with("N: Name=") && line.contains("Keyboard"))));
+    blocks.sort_by_key(|block| (!block.contains("N: Name=\"muOS-Keys\""), block.lines().any(|line| line.starts_with("N: Name=") && (line.contains("Keyboard") || line.contains("Mouse")))));
     blocks.into_iter().find_map(|block| {
         // the name comes in quotes
         let name = block.lines().find_map(|line| line.strip_prefix("N: Name="))?.trim_matches('"');
@@ -244,6 +245,10 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         // how far each way the left stick has gone, logged as it goes
         // further, for a stick that falls short one way
         let mut furthest = [0i32; 4];
+        // how far each way the left stick of a pad from 0 up has been seen
+        // to go, its full push: the RG DS's under InputPlumber stops at 72 %
+        // of the range down and 75 % left (#110)
+        let mut reach = [0.7f32; 4];
         // InputPlumber's pad, as ROCKNIX gives the RK3566 handhelds from
         // November 2026, a DualSense with sticks from 0 to 255
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
@@ -337,7 +342,14 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                 }
                 (3, None) if (code as usize) < pad.axes.len() => {
                     pad.axes[code as usize] = match ranges.get(code as usize).copied().flatten() {
-                        Some((least, most)) if least >= 0 => ((2 * value - least - most) as f32 / (most - least) as f32 * STICK) as i32,
+                        Some((least, most)) if least >= 0 => {
+                            let along = (2 * value - least - most) as f32 / (most - least) as f32;
+                            let side = code as usize * 2 + usize::from(along > 0.0);
+                            if code < 2 {
+                                reach[side] = reach[side].max(along.abs());
+                            }
+                            (along / if code < 2 { reach[side] } else { 1.0 } * STICK) as i32
+                        }
                         _ => value,
                     }
                 }
@@ -749,15 +761,15 @@ mod tests {
     }
 
     #[test]
-    fn the_osh_pb_pad_wins_over_its_keyboard_half() {
+    fn the_osh_pb_pad_wins_over_its_keyboard_and_mouse_halves() {
         // an RG351P's devices under ROCKNIX, the keyboard half listed first
-        let devices = ["rk805 pwrkey", "OpenSimHardware OSH PB Controller Keyboard", "OpenSimHardware OSH PB Controller", "adc-keys"]
+        let devices = ["rk805 pwrkey", "OpenSimHardware OSH PB Controller Keyboard", "OpenSimHardware OSH PB Controller Mouse", "OpenSimHardware OSH PB Controller", "adc-keys"]
             .iter()
             .enumerate()
             .map(|(i, name)| format!("I: Bus=0003 Vendor=1209 Product=3100 Version=0111\nN: Name=\"{name}\"\nH: Handlers=event{i}\n"))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(pad_among(&devices), Some(("/dev/input/event2".to_owned(), "OpenSimHardware OSH PB Controller".to_owned())));
+        assert_eq!(pad_among(&devices), Some(("/dev/input/event3".to_owned(), "OpenSimHardware OSH PB Controller".to_owned())));
     }
 
     #[test]
