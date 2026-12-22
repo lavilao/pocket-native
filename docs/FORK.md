@@ -55,10 +55,10 @@ git merge --no-ff upstream/master   # first parent: the fork, second: upstream
 2. **Put the 32-bit bits back**, the ones listed below that upstream does
    not have. That is the whole delta; if a conflict is not about one of
    them, upstream's version stands.
-3. **Keep the app's request codes** in `scripts/android/java/io/github/pocketnative/Launcher.java`:
-   `ADD_FOLDER`, `ADD_PACK`, `BUILD_FOLDER = 3`, `PICK_KEYS = 4`,
-   `ADD_CIA = 5`. Upstream added `BUILD_FOLDER` and `PICK_KEYS`; `ADD_CIA`
-   moved from 3 to 5 for them, and the two sides' `onActivityResult`
+3. **Keep the app's request codes** in `android/app/java/io/github/pocketnative/Launcher.java`:
+   `ADD_FOLDER = 1`, `ADD_PACK = 2`, `BUILD_FOLDER = 3`, `PICK_KEYS = 4`,
+   `ADD_CIA = 13`. Upstream took 5 to 12 for its own flows; `ADD_CIA`
+   keeps the next free code, and the two sides' `onActivityResult`
    branches both have to survive. This seam has broken silently before:
    the tree compiled as two halves, `javac` reported `'else' without 'if'`,
    and every Android build failed at the APK step.
@@ -95,7 +95,7 @@ from upstream in that folder is a merge mistake.
   engine merged fine.
 - `javac` from a platform's `android.jar` is enough to check that seam by
   hand: `javac -nowarn --release 11 -classpath <android.jar> -d classes
-  $(find scripts/android/java -name '*.java')`. An old stub jar reporting
+  $(find android/app/java -name '*.java')`. An old stub jar reporting
   `FLAG_MUTABLE` is the stub's fault, not the code's.
 - A local build does not replace CI here: the fork's 32-bit artifacts are
   produced by `ci-32bit.yml`, so report the merge as verified by CI, with

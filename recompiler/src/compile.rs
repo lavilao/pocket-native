@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// floating point has to round exactly the way the interpreter does, so
 /// nothing may be fused into a multiply-add.
@@ -68,6 +68,9 @@ fn compiler_command(compiler: &str) -> Command {
 /// many, answering whether to go on.
 pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
+/// where a build's notes go, a phone's build log has no stderr.
+pub type Say<'a> = &'a (dyn Fn(String) + Sync);
+
 /// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
     self::program(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -104,9 +107,10 @@ pub fn check() -> Result<(), String> {
 }
 
 /// compiles sources, file names inside dir, and links them into library,
-/// telling progress how many of them are done after each one.
-pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progress) -> Result<(), String> {
-    shared(&objects(dir, sources, progress)?, library)
+/// telling progress how many of them are done after each one and say
+/// what goes wrong or slow.
+pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progress, say: Say) -> Result<(), String> {
+    shared(&objects(dir, sources, progress, say)?, library)
 }
 
 /// what a compiler takes for a file of recompiled code, about, at most:
@@ -212,8 +216,8 @@ pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>
 /// stopping when progress says so. another file starts only while memory
 /// has room for it, and one that fails beside others, gcc killed for
 /// memory, or the newest when memory runs short, goes again with fewer at
-/// once from then on.
-pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec<PathBuf>, String> {
+/// once until a file done leaves room for two more.
+pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
     let per_file = compiler_kib(&compiler);
@@ -230,7 +234,12 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     let next = AtomicUsize::new(0);
     let command = || base_command(&compiler, dir);
     // None when it gave way for memory
-    let compiles = |source: &String, mine: usize| -> Option<bool> {
+    // the files that took longest, for the log: MH3U sat at 215 of 218 for
+    // the best part of an hour on a phone
+    let slowest = Mutex::new(Vec::<(Duration, String)>::new());
+    let compile = |source: &String, mine: usize| -> Option<bool> {
+        let began = Instant::now();
+        let mut told = 0;
         let path = dir.join(source);
         let object = path.with_extension("o");
         let said = path.with_extension("err");
@@ -253,6 +262,11 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     let _ = std::fs::remove_file(&said);
                     return None;
                 }
+                let minutes = began.elapsed().as_secs() / 60;
+                if [5, 15, 30, 60].iter().any(|&at| minutes >= at && told < at) {
+                    told = minutes;
+                    say(format!("{source} still compiling after {minutes} min"));
+                }
                 std::thread::sleep(Duration::from_millis(50));
             };
             stderr = std::fs::read(&said).unwrap_or_default();
@@ -262,6 +276,7 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         }
         let _ = std::fs::remove_file(&said);
         if success {
+            slowest.lock().unwrap().push((began.elapsed(), source.clone()));
             return Some(true);
         }
         let errors = String::from_utf8_lossy(&stderr);
@@ -276,8 +291,27 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
         {
             return Some(true);
         }
-        eprint!("{errors}");
+        say(errors.trim_end().to_owned());
         Some(false)
+    };
+    // a build cut short keeps what it compiled: an object whose commands,
+    // source and headers are as they were when it was made isn't made again
+    let headers = headers(dir);
+    let kept = AtomicUsize::new(0);
+    let compiles = |source: &String, mine: usize| -> Option<bool> {
+        let path = dir.join(source);
+        let (object, made_from) = (path.with_extension("o"), path.with_extension("key"));
+        let key = key(&steps(&compiler, dir, source), &path, headers);
+        if key.is_some() && object.is_file() && std::fs::read_to_string(&made_from).ok() == key {
+            kept.fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
+        let _ = std::fs::remove_file(&made_from);
+        let compiled = compile(source, mine);
+        if let (Some(true), Some(key)) = (compiled, &key) {
+            let _ = std::fs::write(&made_from, key);
+        }
+        compiled
     };
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -306,16 +340,19 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).clamp(1, *limit);
                     left.push_back(source);
-                    eprintln!("{source} gave way, memory ran short: it goes again, {limit} at a time from here");
+                    say(format!("{source} gave way, memory ran short: it goes again, {limit} at a time from here"));
                 } else if compiled == Some(false) && *running > 1 {
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                     *limit = (*running - 1).min(*limit);
                     left.push_back(source);
-                    eprintln!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here");
+                    say(format!("{source} failed beside others, most likely out of memory: it goes again, {limit} at a time from here"));
                 } else {
                     let compiled = compiled == Some(true);
                     if !compiled {
                         failures.lock().unwrap().push(source.clone());
+                    } else if *limit < jobs && available_kib().is_some_and(|kib| kib >= 2 * per_file) {
+                        *limit += 1;
+                        say(format!("memory has room again: {limit} at a time from here"));
                     }
                     if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, sources.len()) {
                         stopped.store(true, Ordering::Relaxed);
@@ -330,11 +367,44 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress) -> Result<Vec
     if stopped.into_inner() {
         return Err("stopped".to_owned());
     }
+    let mut slowest = slowest.into_inner().unwrap();
+    slowest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let slowest: Vec<String> = slowest.iter().take(3).filter(|(took, _)| took.as_secs() >= 60).map(|(took, source)| format!("{source} {} s", took.as_secs())).collect();
+    let kept = kept.into_inner();
+    if kept > 0 {
+        say(format!("{kept} of {} files kept from a build cut short", sources.len()));
+    }
+    if !slowest.is_empty() {
+        say(format!("slowest to compile: {}", slowest.join(", ")));
+    }
     let failures = failures.into_inner().unwrap();
     if !failures.is_empty() {
         return Err(format!("{} failed to compile, {}", failures.len(), failures.join(" ")));
     }
     Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
+}
+
+/// what an object is made from, its commands, its source and the headers
+/// beside it, as kept in its .key once it compiled.
+fn key(steps: &[Command], source: &Path, headers: u64) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    steps.iter().for_each(|step| format!("{step:?}").hash(&mut hasher));
+    std::fs::read(source).ok()?.hash(&mut hasher);
+    headers.hash(&mut hasher);
+    Some(format!("{:016x}\n", hasher.finish()))
+}
+
+/// the headers in dir, which its sources include.
+fn headers(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "h")).collect();
+    found.sort();
+    let mut hasher = std::hash::DefaultHasher::new();
+    for header in found {
+        (header.file_name(), std::fs::read(&header).ok()).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// what the assembler says of a branch gcc took for in reach and wasn't,
@@ -487,6 +557,29 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// a build cut short goes on from the objects it made, and a header
+    /// changed since makes them again.
+    #[test]
+    fn objects_made_before_are_kept_until_a_header_changes() {
+        let dir = std::env::temp_dir().join(format!("pn-compile-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.h"), "#define A 1\n").unwrap();
+        std::fs::write(dir.join("x.c"), "#include \"a.h\"\nint x(void) { return A; }\n").unwrap();
+        let said = Mutex::new(Vec::new());
+        let kept = || {
+            said.lock().unwrap().clear();
+            objects(&dir, &["x.c".to_owned()], &|_, _| true, &|text| said.lock().unwrap().push(text)).unwrap();
+            said.lock().unwrap().iter().any(|text| text.starts_with("1 of 1 files kept"))
+        };
+        assert!(!kept());
+        assert!(kept());
+        std::fs::write(dir.join("a.h"), "#define A 2\n").unwrap();
+        assert!(!kept());
+        assert!(kept());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_branch_out_of_reach_goes_over_a_plain_one() {
         assert_eq!(far("\tbne\t.L5", ".Lo").unwrap(), "\tb.eq\t.Lo\n\tb\t.L5\n.Lo:");
@@ -517,7 +610,7 @@ mod tests {
         if std::env::var("CC").is_err() {
             std::env::set_var("CC", "aarch64-linux-gnu-gcc");
         }
-        assert!(objects(&dir, &["a64_000.S".to_owned()], &|_, _| true).is_ok());
+        assert!(objects(&dir, &["a64_000.S".to_owned()], &|_, _| true, &|_| {}).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -532,7 +625,7 @@ mod tests {
         if std::env::var("CC").is_err() {
             std::env::set_var("CC", "aarch64-linux-gnu-gcc");
         }
-        assert!(objects(&dir, &["far.c".to_owned()], &|_, _| true).is_ok());
+        assert!(objects(&dir, &["far.c".to_owned()], &|_, _| true, &|_| {}).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

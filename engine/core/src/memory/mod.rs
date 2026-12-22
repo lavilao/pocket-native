@@ -9,6 +9,7 @@ pub mod fastmem;
 pub use fastmem::reserve_early;
 pub mod physical;
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +39,7 @@ impl Permission {
 }
 
 /// MemoryState as the kernel reports it through svcQueryMemory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum MemoryState {
     Free = 0,
@@ -56,13 +57,27 @@ pub enum MemoryState {
 }
 
 /// one contiguous virtual mapping.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Mapping {
     pub base: VAddr,
     pub size: u32,
     pub paddr: u32,
+    #[serde(with = "zakuro_common::serial::flags")]
     pub permission: Permission,
     pub state: MemoryState,
+}
+
+/// the address space as a saved state keeps it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Layout {
+    mappings: Vec<Mapping>,
+    /// runs of pages, the first's number, how many, and the physical
+    /// addresses they read and write at, none where they don't.
+    pages: Vec<(u32, u32, Option<u32>, Option<u32>)>,
+    linear_base: VAddr,
+    /// the allocated FCRAM pages, the first and how many, and the regions.
+    allocated: Vec<(u32, u32)>,
+    regions: [(u32, u32); 3],
 }
 
 /// what svcQueryMemory hands back.
@@ -259,6 +274,19 @@ impl Memory {
         true
     }
 
+    /// lets the guest write to mapped pages or not, false when one isn't
+    /// mapped. the fastmem view lets it anyway.
+    pub fn protect(&mut self, vaddr: VAddr, size: u32, permission: Permission) -> bool {
+        let pages = (vaddr >> PAGE_BITS) as usize..(vaddr as usize + size as usize).div_ceil(PAGE_SIZE as usize);
+        if pages.end > self.read_table.len() || pages.clone().any(|page| self.read_table[page].is_null()) {
+            return false;
+        }
+        for page in pages {
+            self.write_table[page] = if permission.contains(Permission::WRITE) { self.read_table[page] } else { std::ptr::null_mut() };
+        }
+        true
+    }
+
     pub fn unmap(&mut self, vaddr: VAddr, size: u32) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(view) = &self.view {
@@ -404,6 +432,15 @@ impl Memory {
 
     /// write_bytes without noting faults, false when a page was unmapped.
     pub fn write_bytes_quiet(&mut self, vaddr: VAddr, data: &[u8]) -> bool {
+        self.write_bytes_to(vaddr, data, false)
+    }
+
+    /// write_bytes_quiet into read-only pages too, as cheats write.
+    pub fn poke_bytes(&mut self, vaddr: VAddr, data: &[u8]) -> bool {
+        self.write_bytes_to(vaddr, data, true)
+    }
+
+    fn write_bytes_to(&mut self, vaddr: VAddr, data: &[u8], read_only: bool) -> bool {
         if self.gpu_reads(vaddr) {
             zakuro_gpu::journal::note(vaddr, data.len() as u32);
         }
@@ -413,7 +450,11 @@ impl Memory {
             let addr = vaddr.wrapping_add(done as u32);
             let offset = (addr & PAGE_MASK) as usize;
             let chunk = (PAGE_SIZE as usize - offset).min(data.len() - done);
-            match self.page_write(addr) {
+            let page = match self.page_write(addr) {
+                None if read_only => self.page_poke(addr),
+                page => page,
+            };
+            match page {
                 Some(page) => page[offset..offset + chunk]
                     .copy_from_slice(&data[done..done + chunk]),
                 None => mapped = false,
@@ -499,6 +540,82 @@ impl Memory {
         }
         // SAFETY: as above, and &mut self means no other borrow is live.
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
+    }
+
+    fn page_poke(&mut self, addr: VAddr) -> Option<&mut [u8]> {
+        let ptr = self.read_table[(addr >> PAGE_BITS) as usize];
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: the same slice of phys as a writable page's, &mut self as
+        // in page_write.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
+    }
+
+    /// the address space as a saved state keeps it, its pages by the
+    /// physical memory behind them.
+    pub(crate) fn layout(&self) -> Layout {
+        let mut pages: Vec<(u32, u32, Option<u32>, Option<u32>)> = Vec::new();
+        let paddr = |ptr: *mut u8| (!ptr.is_null()).then(|| self.phys.paddr_of(ptr)).flatten();
+        for (index, (&read, &write)) in self.read_table.iter().zip(&self.write_table).enumerate() {
+            let (read, write) = (paddr(read), paddr(write));
+            if read.is_none() && write.is_none() {
+                continue;
+            }
+            let next = |run: Option<u32>, count: u32| run.map(|paddr| paddr + count * PAGE_SIZE);
+            match pages.last_mut() {
+                Some((first, count, run_read, run_write)) if *first + *count == index as u32 && next(*run_read, *count) == read && next(*run_write, *count) == write => *count += 1,
+                _ => pages.push((index as u32, 1, read, write)),
+            }
+        }
+        let (allocated, regions) = self.phys.allocations();
+        Layout { mappings: self.mappings.values().copied().collect(), pages, linear_base: self.linear_base, allocated, regions }
+    }
+
+    /// takes up a saved layout, the page tables and the host's view of the
+    /// address space made again for it.
+    pub(crate) fn set_layout(&mut self, layout: Layout) -> Result<(), String> {
+        if !self.phys.set_allocations(&layout.allocated, layout.regions) {
+            return Err("the state's memory is laid out for another game".into());
+        }
+        self.mappings = layout.mappings.into_iter().map(|mapping| (mapping.base, mapping)).collect();
+        self.read_table.fill(std::ptr::null_mut());
+        self.write_table.fill(std::ptr::null_mut());
+        self.new_fault = None;
+        self.linear_base = layout.linear_base;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(view) = &self.view {
+            view.unmap(0, u32::MAX);
+        }
+        for (first, count, read, write) in layout.pages {
+            for page in 0..count {
+                let index = (first + page) as usize;
+                if index >= self.read_table.len() {
+                    break;
+                }
+                let mut host = |paddr: Option<u32>| paddr.and_then(|paddr| self.phys.host_slice_mut(paddr + page * PAGE_SIZE, PAGE_SIZE)).map_or(std::ptr::null_mut(), |slice| slice.as_mut_ptr());
+                let (read, write) = (host(read), host(write));
+                self.read_table[index] = read;
+                self.write_table[index] = write;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (Some(view), Some(paddr)) = (&self.view, read.or(write)) {
+                // a run across two memories goes a page at a time
+                let pieces = match self.phys.backing(paddr, count * PAGE_SIZE) {
+                    Some(_) => vec![(0, count)],
+                    None => (0..count).map(|page| (page, 1)).collect(),
+                };
+                for (page, pages) in pieces {
+                    let (vaddr, paddr) = ((first + page) << PAGE_BITS, paddr + page * PAGE_SIZE);
+                    if let Some((fd, offset)) = self.phys.backing(paddr, pages * PAGE_SIZE) {
+                        if !view.map(vaddr, pages * PAGE_SIZE, fd, offset) {
+                            log::error!("the fastmem view could not map 0x{vaddr:08X} again");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// the read and write page tables, a host pointer per 4 KiB page or

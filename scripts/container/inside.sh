@@ -12,6 +12,8 @@ FONT_URL=https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58a
 # and their open-source Mii parts, heads with no faces, for Mii heads where
 # the console's own aren't given
 MII_URL=https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h
+# from GitHub, else jsDelivr's copy of the same commit
+get() { curl -sSfL "$1" -o "$2" || curl -sSfL "$(sed 's#^https://raw.githubusercontent.com/\([^/]*\)/\([^/]*\)/\([^/]*\)/#https://cdn.jsdelivr.net/gh/\1/\2@\3/#' <<< "$1")" -o "$2"; }
 
 rom="$1"
 keys="${2:-}"
@@ -51,6 +53,11 @@ case "${rom,,}" in
 esac
 id=$(python3 tools/title_id.py "$game")
 name=$(sed -n '/^name = "/{s/^name = "\(.*\)"$/\1/p;q}' "titles/$id/profile.toml" 2>/dev/null || true)
+# the folders as recompiler/abi/src/folders.rs lays them out, a Download Play
+# child in Download Play's folder, which starts it
+top="/out/Pocket Native"
+folder="$top/games/$id"
+case "$id" in 00040001*) folder="$top/games/download-play/$id"; name=${name:-Download Play} ;; esac
 echo "== $id ${name:-(no profile yet)}"
 
 # the game's code goes to the handheld, or with BITS=32 to a 32-bit Android
@@ -64,30 +71,40 @@ if [ "${BITS:-64}" = 32 ]; then
     handheld=
 fi
 
-echo "== building the recompiler"
+echo "== building the recompiler and Pocket Native"
 cargo build --release --locked -p recomp3ds --bin 3dsrecomp
+# a Pocket Native folder from before 0.7.0 into the layout of now
+"$CARGO_TARGET_DIR/release/3dsrecomp" migrate /out
+# what the game hands out through Download Play, built after it
+rm -f /work/child.cci
+case "$id" in 00040001*) ;; *) "$CARGO_TARGET_DIR/release/3dsrecomp" child "$game" /work ${keys:+--keys "$keys"} || echo "== its Download Play child is left out" ;; esac
 if [ -n "$handheld" ] && [ -z "${PN_GAME_ONLY:-}" ]; then
     cargo build --release --locked --target aarch64-unknown-linux-gnu -p pocket-native
 fi
+# the updates and mods picked, else the ones beside the game that start
+# ticked: the mods put in, the update decrypted for its code
+rm -rf /work/update
+update=$("$CARGO_TARGET_DIR/release/3dsrecomp" take "$1" "$id" /out --work /work ${keys:+--keys "$keys"} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} | tee /dev/stderr | sed -n 's/^update\t//p')
 
 echo "== recompiling the game for $([ -n "$handheld" ] && echo the handheld || echo a 32-bit Android device)"
 # where the handheld had to interpret, which it writes beside the game on
 # the card, comes back with the card's folder and is recompiled too
 hints="$HOME/.local/share/3dsrecomp/$id.hints"
 rm -f "$hints"
-if [ -s "/out/Pocket Native/pocket-native/games/$id/title.hints" ]; then
+if [ -s "$folder/title.hints" ]; then
     mkdir -p "$(dirname "$hints")"
-    cp "/out/Pocket Native/pocket-native/games/$id/title.hints" "$hints"
+    cp "$folder/title.hints" "$hints"
     echo "== with $(wc -l < "$hints") places the handheld interpreted"
 fi
 overrides=()
 [ -d "titles/$id/overrides" ] && overrides=(--overrides "titles/$id/overrides")
-# the handheld's game goes out as arm64 assembly, which 3dsrecomp writes
-# with RECOMP_A64=1, a 32-bit Android device's as C its armv7 compiler takes
+# the game's code mods and code cheats on go into its code; the handheld's
+# game goes out as arm64 assembly, which 3dsrecomp writes with RECOMP_A64=1,
+# a 32-bit Android device's as C its armv7 compiler takes
 if [ -n "$handheld" ]; then
-    RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM CC="$cc" "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}"
+    RECOMP_CFLAGS=-DRECOMP_FASTMEM RECOMP_A64=1 CC="$cc" "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top" ${update:+--update "$update"}
 else
-    RECOMP_CFLAGS=-DRECOMP_FASTMEM CC="$cc" "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}"
+    RECOMP_CFLAGS=-DRECOMP_FASTMEM CC="$cc" "$CARGO_TARGET_DIR/release/3dsrecomp" build "$game" "/work/recomp/$id" "${overrides[@]}" --mods "$top" ${update:+--update "$update"}
 fi
 
 echo "== finding the game's shaders"
@@ -98,14 +115,14 @@ rm -rf /work/vertex
 titled=()
 if [ -n "${PN_PRECACHE:-}" ]; then
     own="titles/$id/shaders.txt"
-    played="/out/Pocket Native/pocket-native/games/$id/data/shaders.txt"
+    played="$top/saves/$id/shaders.txt"
     if [ -f "$played" ]; then
         rm -f "/work/played-$id.txt"
         "$CARGO_TARGET_DIR/release/3dsrecomp" learn "$game" "$played" "/work/played-$id.txt" | tail -1 || true
         if [ -f "/work/played-$id.txt" ]; then
             # the list to share, its vertex shaders by key and no game data
-            mkdir -p "/out/Pocket Native/shaders to share"
-            cp "/work/played-$id.txt" "/out/Pocket Native/shaders to share/$id.txt"
+            mkdir -p "$top/shaders to share"
+            cp "/work/played-$id.txt" "$top/shaders to share/$id.txt"
             ours=()
             if [ -f "$own" ]; then ours=("$own"); fi
             { head -1 "/work/played-$id.txt"; tail -q -n +2 "/work/played-$id.txt" "${ours[@]}" | sort -u; } > "/work/own-$id.txt"
@@ -121,26 +138,29 @@ fi
 
 if [ ! -f /work/shared_font.bin ]; then
     echo "== making the system font"
-    curl -sSfL "$FONT_URL" -o /work/shared_font.app.romfs.h
+    get "$FONT_URL" /work/shared_font.app.romfs.h
     python3 tools/make_shared_font.py /work/shared_font.app.romfs.h /work/shared_font.bin
 fi
 
 echo "== putting Pocket Native together"
-top="/out/Pocket Native"
-pn="$top/pocket-native"
-mkdir -p "$pn/games/$id/sysdata"
+engine="$top/engine"
+mkdir -p "$folder/sysdata"
 # Pocket Native itself, unless only the game is wanted, for a card or the
 # Android app that has it already
-if [ -n "$handheld" ] && [ -z "${PN_GAME_ONLY:-}" ]; then
-    aarch64-linux-gnu-strip -o "$pn/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
-    cp scripts/device/run.sh scripts/device/power.sh scripts/device/3ds.sh "$pn/"
-    chmod +x "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
+if [ -z "${PN_GAME_ONLY:-}" ]; then
+    mkdir -p "$engine"
+    if [ -n "$handheld" ]; then
+        aarch64-linux-gnu-strip -o "$engine/pocket-native" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/pocket-native"
+        (cd "$engine" && sha256sum pocket-native > pocket-native.sha256)
+        for script in run migrate power 3ds; do cp "scripts/device/$script.sh" "$engine/$script"; done
+        chmod +x "$engine/run" "$engine/migrate" "$engine/power" "$engine/3ds" "$engine/pocket-native"
+    fi
+    rm -rf "$engine/titles" && cp -r titles "$engine/titles"
+    cp LICENSE CREDITS.md assets/fonts/OFL.txt "$engine/"
+    python3 tools/third_party.py "$engine/THIRD_PARTY_LICENSES.txt" >/dev/null
 fi
-rm -rf "$pn/titles" && cp -r titles "$pn/titles"
-cp LICENSE CREDITS.md assets/fonts/OFL.txt "$pn/"
-python3 tools/third_party.py "$pn/THIRD_PARTY_LICENSES.txt" >/dev/null
-"$strip" -o "$pn/games/$id/title.so" "/work/recomp/$id/$id.so"
-cp /work/shared_font.bin "$pn/games/$id/sysdata/shared_font.bin"
+"$strip" -o "$folder/title.so" "/work/recomp/$id/$id.so"
+cp /work/shared_font.bin "$folder/sysdata/shared_font.bin"
 # Mii heads, experimental: the console's Mii parts from the kit's folder, a
 # game that carries them (Animal Crossing: New Leaf does) or Nintendo's
 # servers with the keys' common key, into every game built, else Azahar's
@@ -153,9 +173,10 @@ if [ ! -f /work/mii_parts.dat ] && [ -n "$keys" ]; then
     python3 tools/mii_download.py "$keys" /work/mii_parts.dat || true
 fi
 if [ ! -f /work/mii_parts.dat ] && [ ! -f /work/mii_placeholder.dat ]; then
-    curl -sSfL "$MII_URL" -o /work/mii.app.romfs.h && python3 tools/mii_parts.py /work/mii.app.romfs.h /work/mii_placeholder.dat || echo "== no Mii placeholder, Mii heads stay blank"
+    get "$MII_URL" /work/mii.app.romfs.h && python3 tools/mii_parts.py /work/mii.app.romfs.h /work/mii_placeholder.dat || echo "== no Mii placeholder, Mii heads stay blank"
 fi
-for sysdata in "$pn"/games/*/sysdata; do
+for sysdata in "$top"/games/*/sysdata "$top"/games/download-play/*/sysdata; do
+    [ -d "$sysdata" ] || continue
     if [ -f /work/mii_parts.dat ]; then
         cp /work/mii_parts.dat "$sysdata/CFL_Res.dat"
         rm -f "$sysdata/CFL_Res.placeholder.dat"
@@ -175,16 +196,62 @@ if [ "$(dd if="$game" bs=4 skip=64 count=1 2>/dev/null)" = NCSD ]; then
     done
     (( end > 0 && end * unit < size )) && size=$(( end * unit ))
 fi
-head -c "$size" "$game" > "$pn/games/$id/game.3ds"
-rm -rf "${pn:?}/games/${id:?}/vertex"
-[ -f /work/vertex/vertex.txt ] && mkdir -p "$pn/games/$id/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$pn/games/$id/vertex/"
-[ -f /work/vertex/precache.txt ] && [ -d "$pn/games/$id/vertex" ] && cp /work/vertex/precache.txt "$pn/games/$id/vertex/"
-rm -f /work/game.*
+# one the same as before is left as it is, its time with it, for a copy to
+# the card to skip; else beside it first, a build from the copy in roms
+# reading it whole
+target="$top/roms/$id.3ds"
+if [ -f "$target" ] && [ "$(stat -c %s "$target")" = "$size" ] && cmp -s -n "$size" "$game" "$target"; then
+    echo "== the game is in roms already"
+else
+    mkdir -p "$top/roms"
+    head -c "$size" "$game" > "$target.part"
+    mv "$target.part" "$target"
+fi
+# its update beside it, which the engine lays over it, gone with a build
+# without one
+if [ -n "$update" ]; then
+    cp "$update" "$top/roms/$id.update.3ds.part"
+    mv "$top/roms/$id.update.3ds.part" "$top/roms/$id.update.3ds"
+else
+    rm -f "$top/roms/$id.update.3ds"
+fi
+# its HOME Menu icon, name, 3D banner and jingle, for frontends
+python3 tools/banner.py "$game" "$folder" || echo "== no icon or banner taken from the game"
+rm -rf "${folder:?}/vertex"
+[ -f /work/vertex/vertex.txt ] && mkdir -p "$folder/vertex" && cp /work/vertex/vertex.txt /work/vertex/*.pica "$folder/vertex/"
+[ -f /work/vertex/precache.txt ] && [ -d "$folder/vertex" ] && cp /work/vertex/precache.txt "$folder/vertex/"
+rm -rf /work/game.* "/work/recomp/${id:?}" /work/update
+# named as its profile, else its HOME Menu name, as kit.rs names it: FAT
+# cards and Windows take no colons and a few other characters in a name, and
+# a frontend's quoting trips on others
+[ -n "$name" ] || name=$(head -n1 "$folder/name.txt" 2>/dev/null || true)
+named=$(printf %s "$name" | sed 's/: / - /g' | tr -d '\\/:*?"<>|'"'"'!$`' | sed 's/^ *//; s/ *$//')
+# Download Play, beside every build: a host hands its child to one with
+# none. A child has no launcher of its own, Download Play starts it
+# the launcher as folders.rs writes it: the engine beside it, or in the
+# Pocket Native folder beside it where only the launchers were moved up
+launcher() { printf '#!/bin/bash\nd="$(dirname "$0")"; [ -f "$d/engine/run" ] || d="$d/Pocket Native"\nexec "$d/engine/run" %s\n' "$1"; }
 if [ -n "$handheld" ]; then
-    # FAT cards and Windows take no colons and a few other characters in a name
-    launcher="$top/$(printf %s "${name:-$id}" | sed 's/: / - /g; s/[\\/:*?"<>|]//g').sh"
-    printf '#!/bin/bash\nexec "$(dirname "$0")/pocket-native/run.sh" %s\n' "$id" > "$launcher"
-    chmod +x "$launcher" "$pn/run.sh" "$pn/power.sh" "$pn/3ds.sh" "$pn/pocket-native"
+    mkdir -p "$top/games/download-play" && printf 'Download Play\n' > "$top/games/download-play/name.txt"
+    launcher download-play > "$top/Download Play.sh"
+    chmod +x "$top/Download Play.sh"
+    case "$id" in 00040001*) ;; *)
+        launcher="$top/${named:-$id}.sh"
+        # two games of one name, a USA and a European copy, each keep their own
+        [ -f "$launcher" ] && ! grep -q "\" $id\$" "$launcher" && launcher="$top/${named:-$id} ($id).sh"
+        launcher "$id" > "$launcher"
+        chmod +x "$launcher"
+        # the one an earlier build named by the title id
+        [ "$launcher" = "$top/$id.sh" ] || ! cmp -s "$launcher" "$top/$id.sh" || rm -f "$top/$id.sh"
+        ;;
+    esac
+fi
+if [ -f /work/child.cci ]; then
+    mv /work/child.cci /work/child-build.cci
+    PN_GAME_ONLY=1 bash "$0" /work/child-build.cci "$keys" || echo "== its Download Play child didn't build"
+    rm -f /work/child-build.cci
+fi
+if [ -n "$handheld" ]; then
     echo "== done: copy \"Pocket Native\" into roms/ports on the handheld's card"
 else
     echo "== done: copy \"Pocket Native\" onto the device and add it in the app"

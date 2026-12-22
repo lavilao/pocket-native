@@ -41,7 +41,7 @@ fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
@@ -203,11 +203,9 @@ impl RomFs {
 /// a .cia's header size, which is also its first field.
 const CIA_HEADER_SIZE: u32 = 0x2020;
 
-/// where the executable content of a .cia starts, and its title id when it
-/// is an update's, whose recompiled build is named after that instead. the
-/// header, certificates, ticket, TMD and contents each start on 64 bytes,
-/// and the contents follow in the order of the TMD's records, those the
-/// header's bitmap has.
+/// where the executable content of a .cia starts. the header, certificates,
+/// ticket, TMD and contents each start on 64 bytes, and the contents follow
+/// in the order of the TMD's records, those the header's bitmap has.
 fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>) -> Result<(u64, Option<u64>), Error> {
     let align = |n: u64| n.next_multiple_of(0x40);
     let bitmap = read(0x20, 0x2000)?;
@@ -255,11 +253,31 @@ pub struct Title {
     pub exheader: ExHeader,
     /// where .code is in the dump, and how big.
     code: (u64, u64),
+    /// the code as code mods changed it, read in its place.
+    patched: Option<Vec<u8>>,
+    /// modules from mods, in place of the game's of the same name.
+    pub mod_modules: Vec<Vec<u8>>,
     pub romfs: Option<RomFs>,
 }
 
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, Error> {
+        Title::open(path.as_ref(), false)
+    }
+
+    /// takes the code and how it's laid out from the game's update, the
+    /// game's own RomFS kept, as the console runs an updated game.
+    pub fn with_update(&mut self, path: &Path) -> Result<(), Error> {
+        let update = Title::open(path, true)?;
+        if update.program_id != self.program_id & 0xFFFF_FFFF | 0x0004_000E_0000_0000 {
+            return error(format!("is title {:016X}, not this game's update", update.program_id));
+        }
+        self.patched = Some(update.code()?);
+        self.exheader = update.exheader;
+        Ok(())
+    }
+
+    fn open(path: &Path, update: bool) -> Result<Title, Error> {
         let mut file = File::open(path)?;
         let read = |file: &mut File, offset: u64, len: usize| -> Result<Vec<u8>, Error> {
             let mut bytes = vec![0; len];
@@ -289,6 +307,12 @@ impl Title {
             return error("the dump is encrypted, it has to be decrypted first");
         }
         let program_id = update_title_id.unwrap_or_else(|| u64_at(&header, 0x118));
+        // an update or DLC repacked as a .3ds as well as a .cia
+        match program_id >> 32 {
+            0x0004_000E if !update && update_title_id.is_none() => return error("this is an update, not a game: build from one as a .cia, or from the game itself"),
+            0x0004_008C => return error("this is downloadable content, not a game: build from the game itself"),
+            _ => {}
+        }
         let exefs = ncch + u32_at(&header, 0x1A0) as u64 * MEDIA_UNIT;
         let romfs_offset = ncch + u32_at(&header, 0x1B0) as u64 * MEDIA_UNIT;
         let romfs_size = u32_at(&header, 0x1B4) as u64 * MEDIA_UNIT;
@@ -321,7 +345,7 @@ impl Title {
             .ok_or(Error("the ExeFS has no .code".into()))?;
 
         let romfs = if has_romfs { read_romfs(&mut file, romfs_offset, read).ok() } else { None };
-        Ok(Title { file: Mutex::new(file), program_id, exheader, code, romfs })
+        Ok(Title { file: Mutex::new(file), program_id, exheader, code, patched: None, mod_modules: Vec::new(), romfs })
     }
 
     pub fn program_id(&self) -> u64 {
@@ -338,12 +362,20 @@ impl Title {
 
     /// the code, the three segments one after another, decompressed.
     pub fn code(&self) -> Result<Vec<u8>, Error> {
+        if let Some(patched) = &self.patched {
+            return Ok(patched.clone());
+        }
         let raw = self.read(self.code.0, self.code.1 as usize)?;
         let code = if self.exheader.compress_code { decompress(&raw)? } else { raw };
         if gba_virtual_console(&code) {
             return error("a GBA Virtual Console game: the 3DS runs these on its GBA hardware, there is no 3DS code to recompile");
         }
         Ok(code)
+    }
+
+    /// has code read as this from now on, the code mods' patched.
+    pub fn patch_code(&mut self, code: Vec<u8>) {
+        self.patched = Some(code);
     }
 
     /// the console's Mii parts (CFL_Res.dat), which a few titles carry among
@@ -470,6 +502,20 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_repacked_as_a_cartridge_is_refused() {
+        let mut image = vec![0; 0x400];
+        image[0x100..0x104].copy_from_slice(b"NCSD");
+        image[0x120] = 1;
+        image[0x300..0x304].copy_from_slice(b"NCCH");
+        image[0x318..0x320].copy_from_slice(&0x0004_000E_001C_7700u64.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("pn-update-{}.3ds", std::process::id()));
+        std::fs::write(&path, &image).unwrap();
+        let refused = Title::load(&path).err().map(|error| error.to_string());
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.as_deref().is_some_and(|error| error.contains("an update")), "{refused:?}");
+    }
 
     #[test]
     fn mii_parts_are_known_by_their_header() {

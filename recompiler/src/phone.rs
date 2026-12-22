@@ -16,6 +16,8 @@ pub struct Verdict {
     /// why, when it isn't fine.
     pub why: String,
     pub jobs: usize,
+    /// what it counted, for the build's log.
+    pub cores: String,
 }
 
 /// cores by implementer and part, as /proc/cpuinfo gives them: their tier,
@@ -129,7 +131,7 @@ pub fn judge(cpuinfo: &str, meminfo: &str) -> Verdict {
     let big = cores.iter().flatten().filter(|core| core.1).count();
     let little = cores.iter().flatten().filter(|core| !core.1).count();
     let jobs = (big + little / 2).min((kib * 2 / (3 * GIB)) as usize).max(1);
-    Verdict { tier, why, jobs }
+    Verdict { tier, why, jobs, cores: format!("{big} fast cores, {little} slow, {gb:.1} GB") }
 }
 
 #[cfg(test)]

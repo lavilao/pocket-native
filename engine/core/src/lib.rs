@@ -1,16 +1,24 @@
 //! the emulated console, CPU, memory, HLE kernel, HLE services and GPU, and
 //! the loop that drives them.
 
+pub mod cheats;
 pub mod cro;
 pub mod dual;
 pub mod hints;
+pub mod live;
 pub mod kernel;
 pub mod loader;
 pub mod memory;
 pub use memory::reserve_early;
+pub use recomp_abi::{folders, found, mods};
 pub mod replay;
 pub mod recompiled;
 pub mod services;
+pub mod state;
+pub mod wireless;
+pub mod enet;
+pub mod room;
+pub mod nasc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -57,7 +65,7 @@ pub struct Config {
     /// software rasterizer drawing them.
     pub software_draws: bool,
     /// how many times the console's resolution the host's GPU draws at, in
-    /// quarters from 1 to 4.
+    /// quarters from 1 to 10.
     pub resolution: f32,
     /// downloadable content beside the game, DLC CIAs. the loader keeps the
     /// ones whose id is this game's and drops the rest.
@@ -65,6 +73,19 @@ pub struct Config {
     /// the time the console's clock starts at, in milliseconds since 1900,
     /// the host's when none, a fixed one makes runs repeat exactly.
     pub clock: Option<u64>,
+    /// the play coins the shared extra data is made with.
+    pub play_coins: u16,
+    /// folders laid over the game's RomFS in turn, a later one's files over
+    /// an earlier one's.
+    pub romfs_mods: Vec<std::path::PathBuf>,
+    /// a mod's exheader.bin with its name, which lays the game's code out
+    /// with room for the mod's own.
+    pub exheader: Option<(String, std::path::PathBuf)>,
+    /// local wireless and where it goes, switched off when none.
+    pub wireless: Option<wireless::Settings>,
+    /// the address this console keeps, what tells it from other consoles,
+    /// the one fixed console when none.
+    pub identity: Option<wireless::Mac>,
 }
 
 impl Default for Config {
@@ -85,6 +106,11 @@ impl Default for Config {
             resolution: 1.0,
             dlc: Vec::new(),
             clock: None,
+            play_coins: services::fs::FIRST_PLAY_COINS,
+            romfs_mods: Vec::new(),
+            exheader: None,
+            wireless: None,
+            identity: None,
         }
     }
 }
@@ -140,6 +166,9 @@ pub struct System {
     /// with the GPU on its own thread and the title paced to real time,
     /// time goes on while the GPU works instead of waiting for it.
     pub realtime_gpu: bool,
+    /// when the frame about to run was due, none when nothing holds it to
+    /// real time.
+    pub frame_due: Option<std::time::Instant>,
     /// the scaled picture each screen had at the last presentation, which
     /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 2],
@@ -149,6 +178,9 @@ pub struct System {
     panel: (Option<([Option<[i32; 4]>; 2], Option<(i32, i32)>, bool, bool, usize)>, u32),
     /// the buffers the screens were given last, as virtual addresses.
     screen_buffers: Vec<u32>,
+    /// what the title flushed since its last command list, an address and a
+    /// size each.
+    flushed: Vec<(u32, u32)>,
     /// the dynamic module loader's state.
     pub cro: cro::CroManager,
     /// errors the title reported through err:f, newest last.
@@ -171,6 +203,10 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
+    /// the cycles from one vertical blank to the next.
+    frame_cycles: u64,
+    /// cycle count at which the frame being run began.
+    frame_began: u64,
     /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
@@ -223,6 +259,18 @@ pub enum StepOutcome {
     Faulted,
 }
 
+/// held by a thread the title waits for: a panic there ends the process,
+/// which would otherwise wait for it without end, quitting too.
+pub(crate) struct Needed;
+
+impl Drop for Needed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
 impl System {
     pub fn new(config: Config) -> System {
         System::new_with_memory(config, 64 * 1024 * 1024)
@@ -257,6 +305,7 @@ impl System {
             showing: [None, None],
             panel: (None, 0),
             screen_buffers: Vec::new(),
+            flushed: Vec::new(),
             cro: cro::CroManager::default(),
             fatal_errors: Vec::new(),
             undefined_seen: BTreeMap::new(),
@@ -268,6 +317,9 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
+            frame_cycles: CYCLES_PER_FRAME,
+            frame_began: 0,
+            frame_due: None,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             core1_cycles: 0,
@@ -318,10 +370,12 @@ impl System {
         // anything
         let input = self.services.hid.input;
         services::hid::update(self, input);
+        services::mic::update(self);
         // run up to the boundary step() would end the frame at, and end it
         // here, once, instead of again when the next frame's first step
         // finds the boundary passed
         let deadline = self.next_frame_boundary;
+        self.frame_began = self.cpu.cycles;
         while self.cpu.cycles < deadline {
             match self.step(Some(deadline)) {
                 StepOutcome::Ran => {}
@@ -329,7 +383,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+        self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
         self.end_frame();
         // the third core done with the frame too, the system the program's
         // until the next
@@ -339,6 +393,11 @@ impl System {
             }
         }
         FrameOutcome::Completed
+    }
+
+    /// vertical blanks so many times a second, the clock and the sound as they were.
+    pub fn set_vblanks(&mut self, per_second: f64) {
+        self.frame_cycles = (kernel::thread::CPU_CLOCK_HZ as f64 / per_second) as u64;
     }
 
     /// advances the machine by one instruction, doing whatever scheduling is
@@ -354,7 +413,7 @@ impl System {
         // fire the end-of-frame work on schedule even when a tool is stepping,
         // or a title waiting on vertical blank would never be woken.
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+            self.next_frame_boundary = self.cpu.cycles + self.frame_cycles;
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
@@ -371,7 +430,7 @@ impl System {
         if self.kernel.core == 0 && dual::any_active() {
             dual::first_step(self);
         }
-        if self.kernel.core == 0 && self.kernel.core1_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) {
+        if self.kernel.core == 0 && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core1_cycles + CORE1_WINDOW) && self.kernel.core1_ready() {
             if dual::active(1) {
                 self.core1_cycles = self.cpu.cycles;
                 self.hand_window(1);
@@ -384,7 +443,7 @@ impl System {
         }
         // a New 3DS title's third core likewise, the whole of its time the
         // title's
-        if self.kernel.core == 0 && dual::active(2) && self.kernel.core2_ready() && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) {
+        if self.kernel.core == 0 && dual::active(2) && (self.kernel.current_thread.is_none() || self.cpu.cycles >= self.core2_cycles + CORE1_WINDOW) && self.kernel.core2_ready() {
             self.core2_cycles = self.cpu.cycles;
             self.hand_window(2);
             if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
@@ -422,7 +481,7 @@ impl System {
         }
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            let mut limit = deadline.unwrap_or(self.cpu.cycles + self.frame_cycles);
             // the second core working on, the first idles a window at a
             // time, the second catching up after each, rather than past what
             // the first waits on from it
@@ -434,10 +493,21 @@ impl System {
             if self.services.dsp.running {
                 limit = limit.min(self.next_audio_frame);
             }
-            match self.kernel.next_event() {
-                Some(tick) if tick > self.cpu.cycles => self.cpu.cycles = tick.min(limit),
-                _ => self.cpu.cycles = limit,
+            let target = match self.kernel.next_event() {
+                Some(tick) if tick > self.cpu.cycles => tick.min(limit),
+                _ => limit,
+            };
+            // the GPU still at work while the console's time is ahead of
+            // real time, it waits for the GPU rather than skipping ahead, so
+            // its interrupt lands when it finished and not a frame on
+            if self.kernel.core == 0 && self.realtime_gpu && target > self.cpu.cycles {
+                if let Some(cycles) = self.wait_gpu_until(target) {
+                    self.cpu.cycles = cycles;
+                    self.kernel.reschedule_pending = true;
+                    return StepOutcome::Ran;
+                }
             }
+            self.cpu.cycles = target;
             self.kernel.reschedule_pending = true;
             return StepOutcome::Ran;
         }
@@ -510,7 +580,8 @@ impl System {
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 interpreted_at(pc | thumb as u32);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    if !library.has_code(pc | thumb as u32) && hints.interpreted(pc, thumb) && self.hints_logged < 300 {
+                    let missing = !library.has_code(pc | thumb as u32) && !library.taken_out(pc | thumb as u32);
+                    if hints.interpreted(pc, thumb, missing) && self.hints_logged < 300 {
                         self.hints_logged += 1;
                         let before = self.history[(self.history_index + HISTORY_LENGTH - 2) % HISTORY_LENGTH];
                         let (left, why, thread) = self.library_left;
@@ -861,6 +932,10 @@ impl System {
         let Some(id) = self.kernel.current_thread else {
             return;
         };
+        let thread = &self.kernel.threads[id as usize];
+        if thread.wait_result.is_none() && thread.wait_syscall.is_none() {
+            return;
+        }
         let thread = self.kernel.thread_mut(id);
         let (Some(result), Some(syscall)) = (thread.wait_result.take(), thread.wait_syscall.take())
         else {
@@ -945,6 +1020,10 @@ impl System {
         // fine enough for
         services::ir_rst::tick(self);
         services::ir::tick(self);
+        services::uds::tick(self);
+        services::soc::tick(self);
+        services::frd::tick(self);
+        services::dlp::tick(self);
     }
 
     /// the stereo samples the console played since the last call, at
@@ -988,6 +1067,7 @@ impl System {
         }
         let (jobs, receiver) = std::sync::mpsc::channel::<GpuJob>();
         let spawned = std::thread::Builder::new().name("gpu".into()).spawn(move || {
+            let _needed = Needed;
             for job in receiver {
                 job();
             }
@@ -1029,6 +1109,7 @@ impl System {
             if !interrupts.is_empty() {
                 done.lock().unwrap().extend(interrupts);
                 finished.fetch_add(1, Ordering::AcqRel);
+                waiter.wake();
             }
             if pending.fetch_sub(1, Ordering::SeqCst) == 1 {
                 waiter.wake();
@@ -1048,6 +1129,35 @@ impl System {
     pub fn wait_gpu(&mut self) {
         self.wait_gpu_idle();
         self.gpu_interrupts();
+    }
+
+    /// waits for GPU work with an interrupt to finish while the console's
+    /// time is ahead of real time, counted from when the frame was due, so a
+    /// game running late catches up instead: done by then, time goes on from
+    /// where it was, else it skips to target as before. none when there is no
+    /// work or real time has caught up.
+    fn wait_gpu_until(&mut self, target: u64) -> Option<u64> {
+        let queue = self.gpu_queue.as_ref()?;
+        if queue.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let (due, cycles) = (self.frame_due?, self.cpu.cycles);
+        let ahead = (cycles - self.frame_began) as u128 * 1_000_000_000 / kernel::thread::CPU_CLOCK_HZ as u128;
+        let until = due + std::time::Duration::from_nanos(ahead as u64);
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        let (finished, pending, waiter) = (queue.finished.clone(), queue.pending.clone(), queue.waiter.clone());
+        let dual = dual::any_active();
+        if dual {
+            dual::release(self);
+        }
+        let done = || finished.load(Ordering::Acquire) > 0 || pending.load(Ordering::Acquire) == 0;
+        waiter.wait_until(done, Some(until));
+        if dual {
+            dual::acquire(self);
+        }
+        Some(if done() { cycles } else { target })
     }
 
     fn wait_gpu_idle(&self) {
@@ -1156,9 +1266,20 @@ impl System {
         self.gpu_work(&[], move |gpu, _, _| gpu.set_framebuffer(screen, active, left, right, stride, format));
     }
 
+    /// the title's CPU flushed a range out of its cache.
+    pub fn flushed(&mut self, addr: u32, len: u32) {
+        zakuro_gpu::journal::note(addr, len);
+        if self.flushed.len() == 64 {
+            self.flushed.remove(0);
+        }
+        self.flushed.push((addr, len));
+    }
+
     pub fn submit_command_list(&mut self, paddr: u32, size: u32) {
+        let flushed = std::mem::take(&mut self.flushed);
         self.gpu_work(&[services::gsp::InterruptId::P3d], move |gpu, renderer, guest| {
             gpu.process_command_list(guest, renderer, paddr, size);
+            gpu.write_back_flushed(guest, &flushed);
         });
     }
 
@@ -1179,6 +1300,13 @@ impl System {
             memory: &mut self.memory,
         };
         self.gpu.sync_memory_for(&mut guest, addr, len, from);
+    }
+
+    /// lets the GPU know the CPU writes a range none of its drawings are in,
+    /// without waiting for it.
+    pub fn cpu_writes_gpu(&mut self, addr: u32, len: u32, from: &'static str) {
+        count_sync(from);
+        self.gpu_work(&[], move |gpu, _, _| gpu.cpu_wrote(addr, len));
     }
 
     /// lets the GPU know a range is about to be written whole: what it drew
@@ -1311,9 +1439,11 @@ impl System {
     /// shows the screens on the panel the host GPU drives itself, each in
     /// its area, left, top, width and height in the panel's pixels, none
     /// for a screen left off, the overlays over them and the top screen
-    /// filtered when smooth. the GPU thread shows them once it drew them,
-    /// the title going on with the next frame meanwhile.
-    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: bool) {
+    /// filtered when smooth, and blended between its last two when
+    /// interpolated, as far as the present's time says. the GPU thread shows
+    /// them once it drew them, the title going on with the next frame
+    /// meanwhile.
+    pub fn present_panel(&mut self, areas: [Option<[i32; 4]>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<zakuro_gpu::Overlay>>, smooth: bool, interpolate: Option<zakuro_gpu::Timing>) {
         let black = self.lcd_force_black;
         // the screens go up again when a picture reached one, the buffers
         // shown, the layout or the overlay changed, and every sixth time
@@ -1332,9 +1462,15 @@ impl System {
         }
         self.gpu_work(&[], move |gpu, _, guest| {
             let state = Some((gpu.pictures, gpu.shown_address(0), gpu.shown_address(1)));
-            // a halfway picture went up for something new, which goes up next
+            // pictures between the new one and the one before go up until
+            // the newer, which comes no later than the longest blended after
             let new = gpu.presented != state;
-            let again = interpolate && std::mem::replace(&mut gpu.presented_new, new);
+            let again = interpolate.is_some_and(|timing| {
+                if new {
+                    gpu.presented_new = timing.at;
+                }
+                timing.at - gpu.presented_new <= zakuro_gpu::Timing::LONGEST
+            });
             if !forced && !new && !again {
                 if let Some((presents, waiter)) = presents {
                     if presents.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -1584,6 +1720,11 @@ struct Waiter {
 
 impl Waiter {
     fn wait(&self, done: impl Fn() -> bool) {
+        self.wait_until(done, None);
+    }
+
+    /// waits for done, or until then.
+    fn wait_until(&self, done: impl Fn() -> bool, until: Option<std::time::Instant>) {
         for _ in 0..16 {
             if done() {
                 return;
@@ -1593,8 +1734,13 @@ impl Waiter {
         *self.thread.lock().unwrap() = Some(std::thread::current());
         self.asleep.store(true, Ordering::SeqCst);
         while !done() {
+            let now = std::time::Instant::now();
+            if until.is_some_and(|until| now >= until) {
+                break;
+            }
             // a wake can't be missed, the timeout is there all the same
-            std::thread::park_timeout(std::time::Duration::from_millis(2));
+            let most = std::time::Duration::from_millis(2);
+            std::thread::park_timeout(until.map_or(most, |until| (until - now).min(most)));
         }
         self.asleep.store(false, Ordering::SeqCst);
     }
@@ -1712,6 +1858,18 @@ mod tests {
         assert_eq!(system.kernel.current_thread, Some(waiter), "{}", system.kernel.describe_wait(waiter));
         assert!(matches!(system.kernel.thread(waiter).wait_result, Some(WaitResult::Signaled(0))));
         assert_eq!(mutex_state(system, handle), (Some(waiter), 1));
+    }
+
+    #[test]
+    fn a_cache_flush_svc_tells_the_gpu_what_the_cpu_wrote() {
+        let mut system = System::new(Config::default());
+        for (number, addr) in [(0x53, 0x1450_0000), (0x54, 0x1460_0000)] {
+            let stamp = zakuro_gpu::journal::now();
+            (system.cpu.regs[1], system.cpu.regs[2]) = (addr, 0x400);
+            kernel::svc::dispatch(&mut system, number);
+            assert_eq!(system.cpu.regs[0], 0);
+            assert_eq!(zakuro_gpu::journal::written_since(stamp, addr, 0x400).0, zakuro_gpu::journal::Written::Something, "svc 0x{number:02X}");
+        }
     }
 
     #[test]

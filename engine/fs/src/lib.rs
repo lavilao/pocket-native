@@ -4,9 +4,11 @@
 
 pub mod cia;
 pub mod exefs;
+pub mod extras;
 pub mod lz77;
 pub mod ncch;
 pub mod ncsd;
+pub mod overlay;
 mod reader;
 pub mod romfs;
 pub mod romfs_build;
@@ -204,12 +206,38 @@ pub struct Title {
     pub exefs: ExeFs,
     exefs_offset: u64,
     pub romfs: Option<RomFs>,
+    /// how long code is with the room a mod's exheader gives it, 0 without.
+    room: usize,
     /// the update installed for it, whose code and exheader it runs.
     update: Option<Box<Update>>,
 }
 
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
+        let path = path.as_ref();
+        let mut title = Title::open(path)?;
+        // the update the kit built beside the game, `<name>.update.3ds`:
+        // its code and exheader take the place of the game's own
+        let beside = path.with_extension("update.3ds");
+        if beside.is_file() {
+            match Title::open(&beside) {
+                Ok(update) if update.program_id() == title.program_id() & 0xFFFF_FFFF | 0x0004_000E_0000_0000 => {
+                    log::info!("the game's update v{} goes over it, {}", update.ncch.version, beside.display());
+                    title.attach_update(Update {
+                        title_id: update.program_id(),
+                        version: update.ncch.version,
+                        beside: true,
+                        title: update,
+                    });
+                }
+                Ok(update) => log::warn!("{} is title {:016X}, not this game's update, left out", beside.display(), update.program_id()),
+                Err(error) => log::warn!("{} could not be read, {error}, left out", beside.display()),
+            }
+        }
+        Ok(title)
+    }
+
+    fn open(path: &Path) -> Result<Title, FsError> {
         let image = Arc::new(RomImage::open(path)?);
         // the format headers live at the start of the file: the first
         // 0x2020 bytes hold a CIA header and every magic (NCSD/NCCH at
@@ -277,6 +305,7 @@ impl Title {
             exefs,
             exefs_offset,
             romfs,
+            room: 0,
             update: None,
         })
     }
@@ -290,6 +319,17 @@ impl Title {
 
     pub fn update(&self) -> Option<&Update> {
         self.update.as_deref()
+    }
+
+    /// where the update's RomFS is in its image and how long, while there is
+    /// an update with one.
+    pub fn update_romfs(&self) -> Option<(u64, u64)> {
+        let update = &self.update.as_ref()?.title;
+        Some((update.romfs.as_ref()?.base, update.ncch.romfs_size.saturating_sub(0x1000)))
+    }
+
+    pub fn update_image(&self) -> Option<&RomImage> {
+        self.update.as_ref().map(|update| &*update.title.image)
     }
 
     pub fn image(&self) -> &RomImage {
@@ -324,13 +364,43 @@ impl Title {
     }
 
     /// the executable image, decompressed if the exheader says it is BLZ'd.
+    /// laid out as a mod's, it goes on in zeros to the end of .bss.
     pub fn code(&self) -> Result<Vec<u8>, FsError> {
         let raw = self.exefs_file(".code").ok_or(FsError::NoCode)?;
-        if self.exheader.compress_code {
-            lz77::decompress(&raw)
-        } else {
-            Ok(raw)
+        let mut code = if self.exheader.compress_code { lz77::decompress(&raw)? } else { raw };
+        if self.room > code.len() {
+            code.resize(self.room, 0);
         }
+        Ok(code)
+    }
+
+    /// lays the code out as a mod's exheader.bin says, which makes .data or
+    /// .bss longer for the mod's own code. the rest of it isn't taken.
+    pub fn lay_out(&mut self, exheader: &[u8]) -> Result<(), String> {
+        let mod_s = ExHeader::parse(exheader).map_err(|error| error.to_string())?;
+        if mod_s.program_id != self.ncch.program_id && mod_s.program_id != self.exheader.program_id {
+            return Err(format!("is for title {:016X}", mod_s.program_id));
+        }
+        let pages = |info: &CodeSetInfo| info.num_pages as u64 * 0x1000;
+        let (text, rodata, data) = (mod_s.text, mod_s.rodata, mod_s.data);
+        let end = data.address as u64 + (data.size as u64 + mod_s.bss_size as u64).next_multiple_of(0x1000).max(pages(&data));
+        if [text, rodata, data].iter().any(|info| info.address % 0x1000 != 0 || info.size as u64 > pages(info))
+            || text.address != self.exheader.text.address
+            || text.address as u64 + pages(&text) > rodata.address as u64
+            || rodata.address as u64 + pages(&rodata) > data.address as u64
+            || end > 0x0400_0000
+        {
+            return Err("lays the code out in a way it can't be".into());
+        }
+        self.room = (pages(&text) + pages(&rodata) + (end - data.address as u64)) as usize;
+        (self.exheader.text, self.exheader.rodata, self.exheader.data) = (text, rodata, data);
+        (self.exheader.bss_size, self.exheader.stack_size) = (mod_s.bss_size, mod_s.stack_size);
+        Ok(())
+    }
+
+    /// whether a mod's exheader lays the code out.
+    pub fn laid_out(&self) -> bool {
+        self.room > 0
     }
 
     /// reads len bytes at offset from a RomFS file. this copies, so a
@@ -367,6 +437,9 @@ pub struct Update {
     pub title: Title,
     pub title_id: u64,
     pub version: u16,
+    /// from `<name>.update.3ds` beside the game, which the kit builds the
+    /// game's own library from, rather than from its CIA at runtime.
+    pub beside: bool,
 }
 
 impl Update {
@@ -386,7 +459,7 @@ impl Update {
             return Err(FsError::EncryptedCia);
         }
         let title = Title::from_image(image, offset)?;
-        Ok(Update { title, title_id: cia.title_id, version: cia.version })
+        Ok(Update { title, title_id: cia.title_id, version: cia.version, beside: false })
     }
 }
 

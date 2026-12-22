@@ -45,6 +45,94 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
         .collect()
 }
 
+/// the runtime's own routines, the same in many titles, each C that
+/// overrides ADDRESS with the routine's words in a comment. in a module
+/// ADDRESS becomes where the routine is loaded.
+const BUILTINS: &[(&str, &str)] = &[
+    ("memcpy_w", include_str!("builtins/memcpy_w.c")),
+    ("memcpy", include_str!("builtins/memcpy.c")),
+    ("lz", include_str!("builtins/lz.c")),
+    ("mtx34_mul", include_str!("builtins/mtx34_mul.c")),
+    ("uncompress_lz", include_str!("builtins/uncompress_lz.c")),
+    ("quat_mtx34", include_str!("builtins/quat_mtx34.c")),
+    ("mtx44_mul", include_str!("builtins/mtx44_mul.c")),
+    ("mtx34_uniform", include_str!("builtins/mtx34_uniform.c")),
+    ("strcmp", include_str!("builtins/strcmp.c")),
+    (
+        "strcmp_v4",
+        concat!(
+            "/* words: E3100003 03110003 1A00001E E92D4000 E59FE0A0 E4902004 E4913004 E042C00E E1CCC002 E01CC38E 01520003 1A000006 E4902004 E4913004 E042C00E E1CCC002 E01CC38E 01520003 0AFFFFF1 E8BD4000 E1A00C03 E0500C02 031C0EFF 1A000007 E1A00803 E0500802 031C0CFF 1A000003 E1A00403 E0500402 031C08FF 00530002 11A00060 E1A0F00E E4D02001 E4D13001 E3520001 21520003 1A000004 E4D02001 E4D13001 E3520001 21520003 0AFFFFF5 E0420003 E1A0F00E */\n",
+            include_str!("builtins/strcmp.c")
+        ),
+    ),
+    ("command_block", include_str!("builtins/command_block.c")),
+    ("mtx34_mulvec", include_str!("builtins/mtx34_mulvec.c")),
+    ("mtx34_rotate", include_str!("builtins/mtx34_rotate.c")),
+    ("pool_reset", include_str!("builtins/pool_reset.c")),
+    ("triangle_circle", include_str!("builtins/triangle_circle.c")),
+    ("fill_w", include_str!("builtins/fill_w.c")),
+    ("inflate_fast", include_str!("builtins/inflate_fast.c")),
+    ("uldivmod", include_str!("builtins/uldivmod.c")),
+    ("yaz0", include_str!("builtins/yaz0.c")),
+    ("uidiv", include_str!("builtins/uidiv.c")),
+    (
+        "yaz0_rev",
+        concat!(
+            "/* words: E92D41F0 E5915004 E6BF4F35 E1A02004 E2811010 E3A05000 E3A0EA01 E24EE001 E1B050A5 1A000001 E4D16001 E3A05080 E1160005 1A000011 E4D13001 E4D17001 E0873403 E1B07623 E003300E E2833001 E2877002 1A000001 E4D17001 E2877012 E0444007 E750C003 E2577001 E4C0C001 1AFFFFFB E3540000 1AFFFFE8 EA000003 E4D1C001 E2544001 E4C0C001 1AFFFFE3 E8BD41F0 E1A00002 E12FFF1E */\n",
+            include_str!("builtins/yaz0.c")
+        ),
+    ),
+];
+
+/// the words a builtin's source gives, each with the bits that have to
+/// match, a ? for a digit that may be anything.
+fn words(source: &str) -> Vec<(u32, u32)> {
+    let start = source.find("words:").map_or(source.len(), |at| at + 6);
+    let end = start + source[start..].find("*/").unwrap_or(0);
+    let hex = |word: String| u32::from_str_radix(&word, 16).expect("a word");
+    source[start..end]
+        .split_whitespace()
+        .map(|word| (hex(word.replace('?', "0")), hex(word.chars().map(|c| if c == '?' { '0' } else { 'F' }).collect())))
+        .collect()
+}
+
+/// the builtins for wherever the executable's or a module's code has their
+/// words, apart from what files already override.
+pub fn builtins(programs: &[(String, crate::discover::Program)], files: &[File]) -> Result<Vec<File>, String> {
+    let mut found = Vec::new();
+    for (index, (module, program)) in programs.iter().enumerate() {
+        let module = (index > 0).then_some(module.as_str());
+        if module.is_some_and(|name| name.is_empty() || !name.chars().all(is_identifier)) {
+            continue;
+        }
+        let text = &program.text;
+        let words: Vec<u32> = text.bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        for (name, source) in BUILTINS {
+            let signature = self::words(source);
+            for (i, window) in words.windows(signature.len()).enumerate() {
+                let address = text.base + 4 * i as u32;
+                let overridden = |o: &Override| o.module.as_deref() == module && o.address & !1 == address;
+                let matches = window.iter().zip(&signature).all(|(&word, &(value, mask))| word & mask == value);
+                if !matches || files.iter().flat_map(|file| &file.overrides).any(overridden) {
+                    continue;
+                }
+                let (path, source) = match module {
+                    None => (format!("builtin_{name}_{address:08X}.c"), source.replace("ADDRESS", &format!("0x{address:08X}"))),
+                    Some(module) => (
+                        format!("builtin_{name}_{module}_{address:X}.c"),
+                        source
+                            .replace("RECOMP_OVERRIDE(ADDRESS)", &format!("RECOMP_OVERRIDE_IN({module}, 0x{address:X})"))
+                            .replace("RECOMP_ORIGINAL(ADDRESS)", &format!("RECOMP_ORIGINAL_IN({module}, 0x{address:X})"))
+                            .replace("ADDRESS", &format!("(m{index:03}_base + 0x{address:X}u)")),
+                    ),
+                };
+                found.push(File { path: path.into(), overrides: parse(&source)?, source });
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// the overrides a C source marks.
 pub fn parse(source: &str) -> Result<Vec<Override>, String> {
     let code = strip_comments(source);
@@ -191,6 +279,30 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn builtins_are_found_by_their_words() {
+        let mut bytes = vec![0; 8];
+        for (_, source) in BUILTINS {
+            assert!(words(source).len() > 8);
+            bytes.extend(words(source).iter().flat_map(|(word, _)| word.to_le_bytes()));
+        }
+        let program = |base| crate::discover::Program {
+            text: crate::image::Segment { base, bytes: bytes.clone() },
+            seeds: Vec::new(),
+            slots: None,
+        };
+        let programs = [("executable".to_owned(), program(0x0010_0000)), ("DllField".to_owned(), program(0x0000_0180))];
+        let found = builtins(&programs, &[]).unwrap();
+        assert_eq!(found.len(), 2 * BUILTINS.len());
+        assert_eq!(found[0].overrides[0].address, 0x0010_0008);
+        assert_eq!(found[1].overrides[0].address, 0x0010_0008 + 4 * words(BUILTINS[0].1).len() as u32);
+        let module = &found[BUILTINS.len()];
+        assert_eq!(module.overrides[0].module.as_deref(), Some("DllField"));
+        assert_eq!(module.overrides[0].address, 0x0188);
+        assert!(module.source.contains("RECOMP_OVERRIDE_IN(DllField, 0x188)") && !module.source.contains("ADDRESS"));
+        assert!(builtins(&programs, &found).unwrap().is_empty());
     }
 
     #[test]

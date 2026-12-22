@@ -123,6 +123,58 @@ void main() {
 }
 "#;
 
+/// the transfer of one pixel to one without the loop, which Mali-G52 runs
+/// in well under half the time.
+pub(super) const TRANSFER_ONE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+uniform ivec2 size;
+uniform int input_height;
+uniform int output_height;
+uniform ivec2 scale;
+uniform int flip;
+uniform int input_format;
+uniform int output_format;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
+uniform int source_height;
+
+uint expand(uint value, uint bits) {
+    return (value << (8u - bits)) | (value >> (2u * bits - 8u));
+}
+
+uvec4 quantize(uvec4 c, int format) {
+    switch (format) {
+    case 0:
+        return c;
+    case 1:
+        return uvec4(c.rgb, 255u);
+    case 2:
+        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 2, 6u), expand(c.b >> 3, 5u), 255u);
+    case 3:
+        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 3, 5u), expand(c.b >> 3, 5u), c.a >= 128u ? 255u : 0u);
+    default:
+        return (c >> 4) * 17u;
+    }
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    int y = flip != 0 ? input_height - 1 - at.y : at.y;
+    vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
+    uvec4 pixel = quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format);
+    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
+}
+"#;
+
 /// a surface's pixels from another's drawn over the same memory in another
 /// format or layout, through the bytes memory would hold, as a write back
 /// and an upload would make them.
@@ -395,8 +447,12 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
     }
     // unit 0 projected, which divides its coordinates by set 0's w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3) as u32 * PROJECTED;
+    // or a cube map, its faces picked by set 0's s, t and w
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1) as u32 * CUBE;
+    // or a shadow map
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 2) as u32 * SHADOW;
     constants[26] = lighting.is_some() as u32;
-    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r);
+    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r) | (r[REG_COLOR_OPERATION] & 3 == 3) as u32 * SHADOW_WRITE;
     constants[28] = depth_flags | if writes_depth { WRITES_DEPTH } else { 0 };
     (constants, lighting.map_or_else(Vec::new, lighting_shape))
 }
@@ -657,142 +713,36 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     out
 }
 
-/// which part of the big fragment stage this run takes out for the affected
-/// PowerVR, ZAKURO_FS_DEBUG, so that the run that finds the construct its
-/// compiler dies on can drop exactly that: one-sampler keeps only unit 0's
-/// color fetch, no-discard takes the alpha test's out, if-compare writes the
-/// alpha test's switch as Adreno's needs it, no-combiners leaves the fetches
-/// and the vertex color alone.
-fn powervr_fragment_probe() -> &'static str {
-    static PROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PROBE.get_or_init(|| {
-        let probe = std::env::var("ZAKURO_FS_DEBUG").unwrap_or_default().trim().to_owned();
-        match probe.as_str() {
-            "" | "trivial" | "sample" | "sample-bias" | "nolight" => {}
-            other => log::warn!("shaders: PowerVR fragment probe ZAKURO_FS_DEBUG={other}"),
-        }
-        probe
-    })
-}
-
-/// takes the probe's part out of the generated source.
-fn powervr_fragment_probe_source(out: &mut String, mode: &str, constants: &[u32; FRAGMENT_CONSTANTS]) {
-    match mode {
-        "one-sampler" => {
-            // unit 1 and 2's color and alpha calls gone, unit 0's alpha kept
-            for unit in 1..3 {
-                for sampler in ["texture", "alpha"] {
-                    *out = out.replace(&format!("texture({sampler}{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
-                }
-            }
-        }
-        "one-fetch" => {
-            // one live sampler fetch in the whole stage: unit 0's color
-            for unit in 1..3 {
-                *out = out.replace(&format!("texture(texture{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
-            }
-            *out = out.replace("texture(alpha0, st0, bias0)", "vec4(0.0)");
-            for unit in 1..3 {
-                *out = out.replace(&format!("texture(alpha{unit}, st{unit}, bias{unit})"), "vec4(0.0)");
-            }
-        }
-        "no-alpha" => {
-            // the color fetches alone, the alpha samplers read as their color's
-            for unit in 0..3 {
-                *out = out.replace(&format!("vec4(t{unit}.rgb, texture(alpha{unit}, st{unit}, bias{unit}).r)"), &format!("t{unit}"));
-            }
-        }
-        "no-discard" => {
-            *out = out.replace(
-                "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n",
-                "",
-            );
-        }
-        "if-compare" => {
-            *out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
-        }
-        "discard-inline" | "discard-late" => {
-            // the test without compare()'s call and switch: the function is
-            // a specialization constant, so the one comparison is written
-            // out. late moves it past the fog, where nothing but the test's
-            // place changes
-            const BLOCK: &str = "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n";
-            let test = constants[27];
-            let function = (test >> 4) & 7;
-            let inline = if test & 1 == 0 || function == 1 {
-                String::new()
-            } else if function == 0 {
-                "    discard;\n".to_owned()
-            } else {
-                let op = match function {
-                    2 => "==",
-                    3 => "!=",
-                    4 => "<",
-                    5 => "<=",
-                    6 => ">",
-                    _ => ">=",
-                };
-                format!("    if (!(color.a {op} reference.x)) {{\n        discard;\n    }}\n")
-            };
-            *out = out.replace(BLOCK, "");
-            if mode == "discard-late" {
-                *out = out.replace("    out_color = written;", &format!("{inline}    out_color = written;"));
-            } else {
-                *out = out.replace("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;", &format!("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n{inline}"));
-            }
-        }
-        "no-combiners" => {
-            *out = out
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("combine_stage("))
-                .collect::<Vec<_>>()
-                .join("\n");
-            out.push('\n');
-            *out = out.replace("    vec4 previous = primary;", "    vec4 previous = textures[0];");
-        }
-        _ => {}
-    }
-}
-
-/// how this run samples textures on the affected PowerVR, from
-/// ZAKURO_PVR_TEXTURE, empty for the program as generated.
-fn powervr_texture_mode() -> &'static str {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| {
-        let mode = std::env::var("ZAKURO_PVR_TEXTURE").unwrap_or_default().trim().to_owned();
-        match mode.as_str() {
-            "" => {}
-            "no-bias" => log::warn!("shaders: PowerVR texture fetches without the LOD bias (ZAKURO_PVR_TEXTURE=no-bias)"),
-            "literal-bias" => log::warn!("shaders: PowerVR texture fetches with a constant LOD bias (ZAKURO_PVR_TEXTURE=literal-bias)"),
-            "lod-zero" => log::warn!("shaders: PowerVR texture fetches through textureLod at 0 (ZAKURO_PVR_TEXTURE=lod-zero)"),
-            other => log::warn!("shaders: ZAKURO_PVR_TEXTURE={other} is not no-bias, literal-bias or lod-zero, keeping the bias"),
-        }
-        mode
-    })
-}
-
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
-    // the generic program stands in while a draw's own compiles, and with
-    // every switch live it is the worst case a driver is asked for:
-    // PowerVR's UniFlex kept the Redmi 9's 3D black rather than compile it.
-    // Its stand-in is then just the vertex color, nothing of the stages, so
-    // the long program is never the one handed to the compiler. Specialized
-    // programs, which are what draws use once built, still take the full
-    // source below.
-    if constants[29] != 0 {
-        let mut stand_in = String::from(
-            "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); }\n",
-        );
-        if writes_depth {
-            // the depth the draw writes still has to come from somewhere:
-            // the vertex stage's two varyings give it back as it had it
-            stand_in = "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 in_color;\nlayout(location = 0) out vec4 out_color;\nlayout(location = 3) in float in_depth_w;\nlayout(location = 6) in float in_w;\nvoid main() { out_color = clamp(in_color, 0.0, 1.0); gl_FragDepth = in_depth_w / in_w; }\n".to_owned();
-        }
-        return stand_in;
+    let (dynamic, config) = (constants[29] != 0, constants[25]);
+    let shadow_write = !dynamic && constants[27] & SHADOW_WRITE != 0;
+    let mut out = String::from("#version 310 es\n");
+    if shadow_write {
+        out.push_str("#extension GL_OES_shader_image_atomic : require\nprecision highp uimage2D;\n");
     }
-    let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n");
+    out.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision mediump samplerCube;\n");
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
+    }
+    // what the program can't reach, left out before the driver reads it:
+    // folding a constant away still costs the driver as much as the code
+    let unit = |n: u32| dynamic || config & 1 << n != 0;
+    for (name, on) in [
+        ("DYNAMIC", dynamic),
+        ("LIGHTING", constants[26] != 0),
+        ("PROCTEX", config & 0x400 != 0),
+        ("UNIT0", unit(0)),
+        ("UNIT1", unit(1)),
+        ("UNIT2", unit(2)),
+        ("BORDER", dynamic || (0..3).any(|n| config & 1 << n != 0 && config & 0x10_0000 << n == 0)),
+        ("APART", dynamic || config & 0x700_0000 != 0),
+        ("FOG", dynamic || constants[24] & 7 == 5),
+        ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
+        ("CUBE", !dynamic && config & CUBE != 0),
+        ("SHADOW", !dynamic && config & SHADOW != 0),
+        ("SHADOW_WRITE", shadow_write),
+    ] {
+        out += &format!("#define WITH_{name} {}\n", on as u32);
     }
     let mut skipping = false;
     for line in FRAGMENT_SOURCE.lines().skip(1) {
@@ -802,7 +752,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             continue;
         }
         if skipping {
-            if line.starts_with("precise vec3 color_operand") {
+            if line.starts_with("#endif") {
                 skipping = false;
             } else {
                 continue;
@@ -821,42 +771,6 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         } else {
             out += &line.replace("set = 0, ", "").replace("precise ", "");
             out.push('\n');
-        }
-    }
-    // the PowerVR probes take their part out before the texture fetches are
-    // rewritten, so one-sampler sees the fetches as generated. With no probe
-    // named, a game the driver's compiler crashes on gets the one fix it
-    // needs: the alpha test's discard written inline, which UniFlex compiles
-    // where the block with compare() and its switch kills it
-    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
-        let probe = powervr_fragment_probe();
-        if !probe.is_empty() {
-            powervr_fragment_probe_source(&mut out, probe, constants);
-        } else if super::programs::game_with_the_discard_fault() {
-            static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            NOTED.get_or_init(|| log::warn!("shaders: this game on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
-            powervr_fragment_probe_source(&mut out, "discard-inline", constants);
-        }
-    }
-    // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
-    // fragment program that samples a texture: no-bias drops the draw's LOD
-    // bias and calls the two-argument texture(), literal-bias keeps the
-    // three-argument form with a constant, lod-zero uses textureLod at 0.
-    // anything else keeps the generated program as it was, the comparison
-    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
-        let mode = powervr_texture_mode();
-        if matches!(mode, "no-bias" | "literal-bias" | "lod-zero") {
-            for unit in 0..3 {
-                for sampler in ["texture", "alpha"] {
-                    let from = format!("texture({sampler}{unit}, st{unit}, bias{unit})");
-                    let to = match mode {
-                        "no-bias" => format!("texture({sampler}{unit}, st{unit})"),
-                        "literal-bias" => format!("texture({sampler}{unit}, st{unit}, 0.25)"),
-                        _ => format!("textureLod({sampler}{unit}, st{unit}, 0.0)"),
-                    };
-                    out = out.replace(&from, &to);
-                }
-            }
         }
     }
     if crate::fast_with(crate::speedup::HALF) {
@@ -891,6 +805,34 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     }
     if ADRENO.load(std::sync::atomic::Ordering::Relaxed) {
         out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
+    }
+    // a game whose alpha test's `discard` the PowerVR GE8320's UniFlex dies
+    // on: the test written inline, which compiles where the call and its
+    // switch kill the driver
+    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) && super::programs::game_with_the_discard_fault() {
+        static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        NOTED.get_or_init(|| log::warn!("shaders: this game on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
+        let test = constants[27];
+        let function = (test >> 4) & 7;
+        let inline = if test & 1 == 0 || function == 1 {
+            String::new()
+        } else if function == 0 {
+            "    discard;\n".to_owned()
+        } else {
+            let op = match function {
+                2 => "==",
+                3 => "!=",
+                4 => "<",
+                5 => "<=",
+                6 => ">",
+                _ => ">=",
+            };
+            format!("    if (!(color.a {op} reference.x)) {{\n        discard;\n    }}\n")
+        };
+        out = out.replace(
+            "    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n#if WITH_ALPHA_TEST\n    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n#endif\n",
+            &format!("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n{inline}"),
+        );
     }
     // ZAKURO_UNROLLED_STAND_INS: the generic program with the six stages
     // written out as before the loop, for telling whether the loop is what
@@ -988,7 +930,95 @@ void main() {
         color = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    vec2 uv = turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
+    vec2 uv = turn == 2 ? 1.0 - p : turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
     color = vec4(texture(canvas, uv).rgb, 1.0);
 }
 "#;
+
+#[cfg(feature = "vulkan")]
+use super::super::vulkan;
+
+#[cfg(feature = "vulkan")]
+/// bytes and shorts, read as parts of one, whole again: the kind is the
+/// type and how many, as the pipeline's key has them
+const WHOLE: &str = "vec4 whole(vec4 raw, uint kind) {
+    if (kind >= 48u) {
+        return raw;
+    }
+    float range = kind < 32u ? 256.0 : 65536.0;
+    vec4 value = roundEven(raw * (range - 1.0));
+    if (kind >> 4u != 1u) {
+        value -= step(vec4(range * 0.5), value) * range;
+    }
+    return vec4(value.xyz, (kind & 15u) < 4u ? 1.0 : value.w);
+}
+";
+
+#[cfg(feature = "vulkan")]
+pub(super) fn vulkan_glsl(gl: &str) -> String {
+    let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = String::with_capacity(gl.len() + 1024);
+    out += "#version 450\n";
+    // lit ones stay at full: on Mali what they convert between the two costs
+    // them a sixth more than full
+    if gl.contains("precision mediump float;") && gl.contains("const uint LIGHTING = 0u;") && gl.contains("const uint DYNAMIC = 0u;") {
+        let full = |line: &str| line.split_once("layout(location = ")?.1.split_once(") in highp ").map(|(location, _)| location.to_owned());
+        out += &format!("// half but for {}\n", gl.lines().filter_map(full).collect::<Vec<_>>().join(" "));
+    }
+    // naga drops calls after a return in the same block and then fails them
+    let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
+    let gl = if vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) { gl } else { gl.replace("-2.0 * position.z - position.w, position.w)", "-position.z, position.w)").replace("(depth * 2.0 - 1.0) * position.w, position.w)", "depth * position.w, position.w)") };
+    let raw = !vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut inputs = Vec::new();
+    for line in gl.lines().skip(1) {
+        if let Some((slot, _)) = line.strip_prefix("layout(location = ").filter(|_| raw).and_then(|rest| rest.split_once(") in vec4 in_")).filter(|(slot, name)| name.strip_suffix(';') == Some(slot)) {
+            if inputs.is_empty() {
+                out += WHOLE;
+            }
+            out += &format!("layout(location = {slot}) in vec4 raw_{slot};\nvec4 in_{slot};\n");
+            inputs.extend(slot.parse::<u32>());
+            continue;
+        }
+        if line == "void main() {" {
+            out += "void main() {\n";
+            inputs.iter().for_each(|slot| out += &format!("    in_{slot} = whole(raw_{slot}, {}u);\n", vulkan::KIND | slot));
+            continue;
+        }
+        if line.starts_with("precision ") || line.starts_with("#extension") {
+            continue;
+        }
+        if !line.contains("layout(") {
+            // most lines: only the precisions and the shadow swap to change
+            if line.contains("p ") || line.contains("imageAtomicCompSwap(") {
+                out += &line.replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(").replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+            } else {
+                out += line;
+            }
+            out.push('\n');
+            continue;
+        }
+        let mut line = line.to_owned();
+        for (n, name) in ["texture0", "texture1", "texture2", "alpha0", "alpha1", "alpha2"].iter().enumerate() {
+            if line == format!("layout(binding = {n}) uniform sampler2D {name};") {
+                line = format!("layout(set = 0, binding = {n}) uniform texture2D {name}_t;\nlayout(set = 0, binding = {}) uniform sampler {name}_s;\n#define {name} sampler2D({name}_t, {name}_s)", n + 16);
+            }
+        }
+        if line == "layout(binding = 6) uniform samplerCube cube0;" {
+            line = "layout(set = 0, binding = 6) uniform textureCube cube0_t;\nlayout(set = 0, binding = 22) uniform sampler cube0_s;\n#define cube0 samplerCube(cube0_t, cube0_s)".into();
+        }
+        if pushes {
+            line = line
+                .replace("layout(std140, binding = 3) uniform Draw {", &format!("layout(push_constant) uniform Draw {{\n    uvec4 vertex_program[{}];", vulkan::DRAW_AT / 16))
+                .replace("layout(std140, binding = 6) uniform Shading {", "layout(push_constant) uniform Shading {");
+        }
+        line = line
+            .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
+            .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
+            .replace("layout(std140, binding = 6) uniform Shading", "layout(std140, set = 0, binding = 10) uniform Shading")
+            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map;", vulkan::SHADOW_MAP)
+            .replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(");
+        out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+        out.push('\n');
+    }
+    out
+}

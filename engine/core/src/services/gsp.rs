@@ -1,5 +1,7 @@
 //! gsp::Gpu, the GPU service.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_common::memory_map::{FCRAM_PADDR, FCRAM_SIZE_NEW3DS, PAGE_SIZE};
 use zakuro_cpu::Bus;
 
@@ -25,7 +27,7 @@ const FRAMEBUFFER_ENTRY_BASE: u32 = 0x04;
 const FRAMEBUFFER_ENTRY_STRIDE: u32 = 0x1C;
 
 /// interrupts GSP relays to the client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum InterruptId {
     Psc0 = 0,
@@ -42,13 +44,13 @@ pub enum InterruptId {
 }
 
 /// one entry from the GX command ring.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GxCommand {
     pub id: u8,
     pub data: [u32; 7],
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct GspState {
     /// the block, the service's to keep: each registration gets a handle
     /// of its own, a title closing one and registering again a new one
@@ -183,11 +185,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // the cache maintenance commands. memory is coherent for us, but a
         // flush says the title's CPU wrote there, which the GPU may have
-        // read before
+        // read before, and an invalidate that it is about to read what the GPU
+        // drew there
         FLUSH_DATA_CACHE | INVALIDATE_DATA_CACHE | STORE_DATA_CACHE => {
-            if id != INVALIDATE_DATA_CACHE {
-                let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
-                zakuro_gpu::journal::note(address, size);
+            let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
+            match id {
+                INVALIDATE_DATA_CACHE => system.sync_gpu_from(address, size, "invalidate"),
+                _ => system.flushed(address, size),
             }
             buffer.reply(&mut system.memory, id, &[]);
             true
@@ -641,6 +645,20 @@ mod tests {
         assert_eq!(physical_to_virtual(&system, 0x315B_8810), 0x315B_8810);
     }
 
+    /// an interrupt after the title unmapped the block, as Dragon Quest VII
+    /// does, spun forever
+    #[test]
+    fn interrupt_after_unmap() {
+        let (mut system, vaddr) = system_with_mapped_gsp_shm();
+        let object = system.services.gsp.shared_memory.unwrap();
+        system.cpu.regs[0] = system.kernel.handles.create(&mut system.kernel.objects, object, "GSP shared memory");
+        system.cpu.regs[1] = vaddr;
+        crate::kernel::svc::dispatch(&mut system, 0x20);
+        signal_interrupt(&mut system, InterruptId::Psc0);
+        signal_interrupt(&mut system, InterruptId::Psc0);
+        assert_eq!(system.services.gsp.shared_memory_address, 0);
+    }
+
     /// maps the GSP shared memory block and points shared_memory_address
     /// at it, the way svcMapMemoryBlock does for a real title, so a test
     /// can write into the FrameBufferInfo table the way a game would.
@@ -724,3 +742,4 @@ mod tests {
         let _ = vaddr;
     }
 }
+

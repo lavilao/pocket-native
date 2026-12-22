@@ -38,6 +38,50 @@ pub enum Layout {
     SideBySide,
     Original,
     BigBeside,
+    /// the small screen over a corner of the big one.
+    Overlay,
+    /// the big screen with both small beside it.
+    Hybrid,
+    /// as the player placed them.
+    Custom,
+}
+
+/// the corner of the big screen the small one is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Corner {
+    TopRight,
+    TopLeft,
+    #[default]
+    BottomRight,
+    BottomLeft,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopRight, Corner::TopLeft, Corner::BottomRight, Corner::BottomLeft];
+}
+
+/// where the player put a screen, four numbers in the file: its middle in parts of the display, its
+/// size in parts of the biggest that fits, and how solid it is in percent,
+/// 0 for not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "[f32; 4]", into = "[f32; 4]")]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub solid: u32,
+}
+
+impl From<[f32; 4]> for Spot {
+    fn from([x, y, size, solid]: [f32; 4]) -> Spot {
+        Spot { x, y, size, solid: solid as u32 }
+    }
+}
+
+impl From<Spot> for [f32; 4] {
+    fn from(spot: Spot) -> [f32; 4] {
+        [spot.x, spot.y, spot.size, spot.solid as f32]
+    }
 }
 
 /// the screens stretched over the display they are on rather than kept in
@@ -73,6 +117,15 @@ pub enum Aspect {
     SixteenNine,
     Stretch,
     Crop,
+}
+
+/// widescreen on, off, or on where the display is wider than 5:3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Widescreen {
+    #[default]
+    Auto,
+    On,
+    Off,
 }
 
 impl Aspect {
@@ -115,11 +168,15 @@ pub enum Buttons {
     Xbox,
 }
 
+/// what a stick moves: the circle pad, the d-pad, the touch cursor, the
+/// C-stick, or nothing but what its pushes are bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stick {
     CirclePad,
     Dpad,
     Touch,
+    CStick,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,11 +187,24 @@ pub enum Dpad {
 }
 
 /// the right stick as the touch cursor, or as the New 3DS's C-stick with L2
-/// and R2 as ZL and ZR.
+/// and R2 as ZL and ZR, or the circle pad or the d-pad, or nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RightStick {
     Cursor,
     CStick,
+    CirclePad,
+    Dpad,
+    Off,
+}
+
+/// a stick's axes the other way: across, up and down, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Invert {
+    #[default]
+    Off,
+    X,
+    Y,
+    Both,
 }
 
 /// whether the touch cursor is drawn over the bottom screen: always, never,
@@ -153,25 +223,100 @@ pub enum Rotation {
     Auto,
     Clockwise,
     CounterClockwise,
+    UpsideDown,
     Off,
+}
+
+/// an Azahar room local play goes through: none, one joined, or one this
+/// device opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomMode {
+    #[default]
+    Off,
+    Join,
+    Host,
+}
+
+/// what draws the games, from the next start: OpenGL ES, or Vulkan where
+/// the build has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Renderer {
+    #[default]
+    Gles,
+    Vulkan,
+}
+
+/// the layout and the filter, which a game has its own of or goes by the
+/// default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screens {
+    pub layout: Layout,
+    /// the bottom screen in the top one's place.
+    pub swapped: bool,
+    /// the filter over the screens, its path in the filters folder or the
+    /// name of one built in, empty for none.
+    pub filter: String,
+    /// Overlay's small screen: its corner, its height and how solid it is,
+    /// in percent of the big one's.
+    pub small_corner: Corner,
+    pub small_size: u32,
+    pub small_solid: u32,
+    /// Custom's two screens on a display on its side and upright.
+    pub custom_sideways: Option<[Spot; 2]>,
+    pub custom_upright: Option<[Spot; 2]>,
+}
+
+impl Default for Screens {
+    fn default() -> Self {
+        Screens { layout: Layout::BigTop, swapped: false, filter: String::new(), small_corner: Corner::default(), small_size: 35, small_solid: 75, custom_sideways: None, custom_upright: None }
+    }
+}
+
+/// a player kept in a list, by their device's address in local play.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Player {
+    pub id: String,
+    pub name: String,
+    /// where they were last heard, for a favorite found again over a VPN.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub address: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub layout: Layout,
-    /// the bottom screen in the top one's place.
-    pub swapped: bool,
+    /// the screens as they are now, the game's own or the default.
+    #[serde(skip)]
+    pub screens: Screens,
+    /// the ones of every game without its own.
+    #[serde(rename = "screens")]
+    pub default_screens: Option<Screens>,
+    /// the layout used last, before there was a default.
+    pub(crate) layout: Option<Layout>,
+    pub(crate) swapped: Option<bool>,
     pub smooth: bool,
     /// with a screen on each display, which of them fill their displays
     /// rather than keep their shape with bars.
     pub stretched: Stretch,
     pub aspect: Aspect,
-    /// how many times the console's resolution the GPU draws at, in
-    /// quarters from 1 to 3.5, from the next start.
+    /// the top screen's 3D drawn wider for a screen wider than 5:3, which
+    /// is 16:9 where the aspect would keep the 3DS's.
+    pub widescreen: Widescreen,
+    /// how many times the console's resolution the GPU draws at, 1 to 10,
+    /// from the next start.
+    #[serde(deserialize_with = "resolution")]
     pub resolution: f32,
-    /// pictures a second the panel is filled up to with ones halfway
-    /// between each two of the top screen's, 30 or 60, 0 for none.
+    /// the top screen's pictures filled in with ones between each two, up
+    /// to the frame cap.
+    pub interpolation: bool,
+    /// the setting interpolation was before, the pictures a second it
+    /// filled up to, 30 or 60, 0 for none: read once into interpolation and
+    /// the frame cap.
+    #[serde(skip_serializing)]
     pub interpolate_to: u32,
     pub show_fps: bool,
     /// the battery and the time under the screens.
@@ -183,8 +328,13 @@ pub struct Settings {
     /// the picture turned onto a sideways panel, as ZAKURO_PANEL_ROTATE
     /// does, which Auto leaves to.
     pub rotation: Rotation,
+    /// the frame cap and power a game starts from, before it has its own.
+    /// the cap is in pictures a second, UNLIMITED for the display's rate.
     pub frame_cap: u32,
     pub power: Power,
+    /// how many times as fast the game runs while fast forward is on,
+    /// UNLIMITED for as fast as it goes.
+    pub fast_forward: u32,
     pub touch_speed: Speed,
     pub cursor: Cursor,
     pub buttons: Buttons,
@@ -198,22 +348,71 @@ pub struct Settings {
     /// or up and down.
     pub reverse_tilt_x: bool,
     pub reverse_tilt_y: bool,
+    pub left_invert: Invert,
+    pub right_invert: Invert,
+    /// how far each stick goes before it counts, in percent of its travel.
+    pub left_dead_zone: u32,
+    pub right_dead_zone: u32,
+    /// the buttons of every game, as a game's own are kept, which a game's
+    /// own go over one by one.
+    #[serde(deserialize_with = "known_keys")]
+    pub mapping: BTreeMap<String, Key>,
+    /// the shortcuts changed, each to its combos of the handheld's buttons,
+    /// "FN+L1", held in that order; none for one turned off.
+    pub shortcuts: BTreeMap<String, Vec<String>>,
     /// buttons and sticks drawn over the screens, for a touch screen with
     /// no gamepad.
     pub touch_controls: bool,
     /// the owner's name games are told.
     pub name: String,
+    /// local play with other devices on the network.
+    pub local_wireless: bool,
+    /// devices to play with that broadcasts don't reach, "192.168.1.20" or
+    /// with a port.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wireless_peers: Vec<String>,
+    /// players kept, and players nothing is taken from or sent to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<Player>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<Player>,
+    /// the first port local play listens on.
+    pub wireless_port: u16,
+    /// this device's address in local play, made the first time it's on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wireless_mac: Option<String>,
+    /// an Azahar room in place of the LAN, its address, "host" or
+    /// "host:port", and its password.
+    pub room: RoomMode,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_address: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub room_password: String,
+    /// the play coins every game is told once set, each game's own until
+    /// then.
+    pub play_coins: Option<u16>,
+    /// what draws once chosen, Defaults' until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<Renderer>,
+    /// the driver Vulkan draws with once chosen: "system", or a folder in
+    /// the drivers folder, as adrenotools packs them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_driver: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            layout: Layout::BigTop,
-            swapped: false,
+            screens: Screens::default(),
+            default_screens: None,
+            layout: None,
+            swapped: None,
             smooth: true,
             stretched: Stretch::Off,
             aspect: Aspect::Original,
+            widescreen: Widescreen::Auto,
             resolution: if strong() { 2.0 } else { 1.0 },
+            interpolation: false,
             interpolate_to: 0,
             show_fps: false,
             show_clock: true,
@@ -222,6 +421,7 @@ impl Default for Settings {
             rotation: Rotation::Auto,
             frame_cap: if strong() { 60 } else { 30 },
             power: Power::Performance,
+            fast_forward: 2,
             touch_speed: Speed::Normal,
             cursor: Cursor::Auto,
             buttons: Buttons::Nintendo,
@@ -230,10 +430,221 @@ impl Default for Settings {
             right_stick: RightStick::Cursor,
             reverse_tilt_x: false,
             reverse_tilt_y: false,
+            left_invert: Invert::Off,
+            right_invert: Invert::Off,
+            left_dead_zone: 11,
+            right_dead_zone: 11,
+            mapping: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
             touch_controls: cfg!(target_os = "android"),
             name: "Player".into(),
+            local_wireless: false,
+            wireless_peers: Vec::new(),
+            favorites: Vec::new(),
+            blocked: Vec::new(),
+            wireless_port: zakuro_core::wireless::DEFAULT_PORT,
+            wireless_mac: None,
+            room: RoomMode::Off,
+            room_address: String::new(),
+            room_password: String::new(),
+            play_coins: None,
+            renderer: None,
+            gpu_driver: None,
         }
     }
+}
+
+/// a frame cap or fast forward with no limit, kept as a number above any
+/// display's rate, which a version from before shows every frame at.
+pub const UNLIMITED: u32 = 1000;
+
+impl Settings {
+    /// the settings as this version keeps them: interpolation up to 30 or
+    /// 60 fps is interpolation on with at least that cap.
+    pub fn upgrade(&mut self) {
+        if self.interpolate_to > 0 {
+            (self.interpolation, self.frame_cap) = (true, self.frame_cap.max(self.interpolate_to));
+            self.interpolate_to = 0;
+        }
+    }
+
+    /// the default for every game without its own screens.
+    pub fn default_screens(&self) -> Screens {
+        self.default_screens.clone().unwrap_or_else(|| Screens { layout: self.layout.unwrap_or(Layout::BigTop), swapped: self.swapped.unwrap_or(false), ..Screens::default() })
+    }
+
+    /// the screens a game starts with, its own over the default. Before
+    /// there was a default each game kept the layout it was left in, which
+    /// stays its own where it isn't the one every game was in.
+    pub fn show_screens_of(&mut self, game: &mut GameSettings) {
+        if let (None, Some(layout)) = (&game.screens, game.layout) {
+            let left = (layout, game.swapped.unwrap_or(false));
+            if left != (self.layout.unwrap_or(Layout::BigTop), self.swapped.unwrap_or(false)) {
+                game.screens = Some(Screens { layout: left.0, swapped: left.1, ..Screens::default() });
+            }
+        }
+        (game.layout, game.swapped) = (None, None);
+        self.screens = game.screens.clone().unwrap_or_else(|| self.default_screens());
+    }
+
+    /// the screens as they are now kept for the game once they aren't the
+    /// default any more.
+    pub fn keep_screens(&self, game: &mut GameSettings) {
+        if game.screens.as_ref().map_or_else(|| self.screens != self.default_screens(), |own| *own != self.screens) {
+            game.screens = Some(self.screens.clone());
+        }
+    }
+
+    /// the renderer chosen, else the device's.
+    pub fn renderer(&self, defaults: Defaults) -> Renderer {
+        self.renderer.unwrap_or(defaults.renderer)
+    }
+
+    /// the driver chosen, else the device's.
+    pub fn gpu_driver(&self, defaults: Defaults) -> &str {
+        self.gpu_driver.as_deref().unwrap_or(defaults.driver)
+    }
+
+    /// what a game draws with: none for OpenGL ES, else Vulkan with a
+    /// driver's folder, none for the system's. ZAKURO_VULKAN and
+    /// ZAKURO_VULKAN_DRIVER, a folder or a name in the drivers folder, set by
+    /// hand over the settings.
+    pub fn vulkan(&self, defaults: Defaults) -> Option<Option<PathBuf>> {
+        let vulkan = std::env::var_os("ZAKURO_VULKAN").is_some() || self.renderer(defaults) == Renderer::Vulkan;
+        let driver = std::env::var("ZAKURO_VULKAN_DRIVER").unwrap_or_else(|_| self.gpu_driver(defaults).to_owned());
+        vulkan.then(|| match driver.as_str() {
+            "" | "system" => None,
+            folder if folder.contains(['/', '\\']) => Some(folder.into()),
+            name => Some(driver_folder(name)),
+        })
+    }
+}
+
+/// what draws where nothing was chosen: in the Android app on an Adreno
+/// Turnip draws on, Vulkan with the built-in Turnip, on Linux on a GPU the
+/// carried PanVK draws better on, Vulkan with it, unless Vulkan crashed
+/// there before; else OpenGL ES, and the system's driver, on Linux on a
+/// Mali the carried PanVK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Defaults {
+    pub renderer: Renderer,
+    pub driver: &'static str,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Defaults { renderer: Renderer::Gles, driver: "system" }
+    }
+}
+
+impl Defaults {
+    /// on a device with the GPU GL names.
+    pub fn of(android: bool, gpu: &str, crashed: bool) -> Defaults {
+        Defaults::on(android, gpu, crashed, || carried_dir().is_some_and(|dir| dir.join(PANVK).join("meta.json").is_file()))
+    }
+
+    /// of, with whether the engine carries PanVK.
+    fn on(android: bool, gpu: &str, crashed: bool, carried: impl Fn() -> bool) -> Defaults {
+        if android {
+            return Defaults::with_vulkan(turnip_draws_on(gpu).then_some(BUILT_IN), crashed);
+        }
+        // on any Mali the carried PanVK, also for Vulkan only turned on
+        let panvk = gpu.contains("Mali") && carried();
+        let mut defaults = Defaults::with_vulkan((panvk && panvk_draws_on(gpu)).then_some(PANVK), crashed);
+        if panvk {
+            defaults.driver = PANVK;
+        }
+        defaults
+    }
+
+    /// Vulkan with the driver that draws better there, or none.
+    pub fn with_vulkan(driver: Option<&'static str>, crashed: bool) -> Defaults {
+        match driver {
+            Some(driver) => Defaults { renderer: if crashed { Renderer::Gles } else { Renderer::Vulkan }, driver },
+            None => Defaults::default(),
+        }
+    }
+}
+
+static DEFAULTS: std::sync::OnceLock<Defaults> = std::sync::OnceLock::new();
+
+/// this device's, once GL named the GPU, OpenGL ES's until then.
+pub fn defaults() -> Defaults {
+    DEFAULTS.get().copied().unwrap_or_default()
+}
+
+/// the device's, from the GPU GL names.
+pub fn set_defaults(defaults: Defaults) {
+    let _ = DEFAULTS.set(defaults);
+}
+
+/// whether GL's name for the GPU is an Adreno of a generation Turnip
+/// draws on, the 6xx, 7xx and 8xx in Mesa's freedreno_devices.py, as
+/// Drivers.java judges it too.
+pub fn turnip_draws_on(gpu: &str) -> bool {
+    let Some(at) = gpu.find("Adreno") else { return false };
+    let rest = gpu[at + "Adreno".len()..].trim_start();
+    let rest = rest.strip_prefix("(TM)").unwrap_or(rest).trim_start();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits == 3 && matches!(rest.as_bytes()[0], b'6'..=b'8')
+}
+
+/// the PanVK Linux engines carry in engine/drivers.
+pub const PANVK: &str = "panvk";
+
+/// whether GL's name for the GPU is one the carried PanVK drew faster on
+/// than OpenGL ES: the Mali-G52 under Panfrost, as on the RG DS.
+pub fn panvk_draws_on(gpu: &str) -> bool {
+    gpu.contains("Mali-G52") && gpu.contains("(Panfrost)")
+}
+
+/// how Vulkan started by default went before: not crashed, crashed the
+/// last time, or crashed some time before that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crashed {
+    No,
+    LastTime,
+    Before,
+}
+
+/// what the player is told once, the start after the crash.
+pub const CRASHED_NOTE: &str = "Vulkan crashed last time, using OpenGL ES";
+
+/// what a crash with Vulkan by default left in the folder: vulkan.starting,
+/// written as it starts and gone once a picture is up, still there; kept as
+/// vulkan.crashed for every start after.
+pub fn crashed_in(dir: &Path) -> Crashed {
+    let crashed = dir.join("vulkan.crashed");
+    if std::fs::rename(dir.join("vulkan.starting"), &crashed).is_ok() {
+        Crashed::LastTime
+    } else if crashed.exists() {
+        Crashed::Before
+    } else {
+        Crashed::No
+    }
+}
+
+/// vulkan.starting, as Vulkan starts.
+pub fn starting_in(dir: &Path) {
+    if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join("vulkan.starting"), b"")) {
+        log::warn!("could not mark Vulkan starting, {error}");
+    }
+}
+
+/// whether vulkan.starting is there, Vulkan started this time.
+pub fn starting(dir: &Path) -> bool {
+    dir.join("vulkan.starting").exists()
+}
+
+/// vulkan.starting gone, a picture up or the game ended.
+pub fn started_in(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("vulkan.starting"));
+}
+
+/// crashed_in for the configuration directory, looked at once.
+pub fn crashed() -> Crashed {
+    static CRASHED: std::sync::OnceLock<Crashed> = std::sync::OnceLock::new();
+    *CRASHED.get_or_init(|| crashed_in(&config_dir()))
 }
 
 /// a game's options by name, on or off, and its advanced settings when the
@@ -247,16 +658,28 @@ pub struct GameSettings {
     pub region: u8,
     pub options: BTreeMap<String, bool>,
     pub advanced: Option<Advanced>,
-    /// the screens' layout and swap the game was last left in.
-    pub layout: Option<Layout>,
-    pub swapped: Option<bool>,
+    /// the game's own layout and filter, over the default.
+    pub screens: Option<Screens>,
+    /// the layout it was left in, before there was a default.
+    pub(crate) layout: Option<Layout>,
+    pub(crate) swapped: Option<bool>,
+    /// the game's own frame cap and power.
     pub frame_cap: Option<u32>,
+    pub power: Option<Power>,
     /// the game's own buttons: a 3DS button, by name, to the handheld's that
-    /// presses it, the others as the controls set them.
+    /// presses it, the others as every game has them.
+    #[serde(deserialize_with = "known_keys")]
     pub buttons: BTreeMap<String, Key>,
+    /// the cheats the menu switched, by name, before their file kept it,
+    /// which goes there when the game starts.
+    pub cheats: BTreeMap<String, bool>,
+    /// nothing drawn in perspective the last time it ran a while, a 2D
+    /// game, which widescreen's Auto keeps at 5:3.
+    pub(crate) flat: Option<bool>,
 }
 
-/// a handheld button in a game's mapping, or none.
+/// a handheld button in a game's mapping, or a stick pushed one way, or
+/// none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Key {
     A,
@@ -268,11 +691,46 @@ pub enum Key {
     Select,
     Start,
     Off,
+    L2,
+    R2,
+    L3,
+    R3,
+    Up,
+    Down,
+    Left,
+    Right,
+    LeftStickUp,
+    LeftStickDown,
+    LeftStickLeft,
+    LeftStickRight,
+    RightStickUp,
+    RightStickDown,
+    RightStickLeft,
+    RightStickRight,
+}
+
+/// a mapping with the keys this version knows, one from a later version's
+/// left out rather than the whole file.
+fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Key>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let names = BTreeMap::<String, String>::deserialize(deserializer)?;
+    Ok(names.into_iter().filter_map(|(button, key)| Some((button, Key::deserialize(key.as_str().into_deserializer()).map_err(|_: serde::de::value::Error| ()).ok()?))).collect())
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, buttons: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new(), flat: None }
+    }
+}
+
+impl GameSettings {
+    /// the game's frame cap and power, else the ones it starts from.
+    pub fn frame_cap(&self, settings: &Settings) -> u32 {
+        self.frame_cap.unwrap_or(settings.frame_cap)
+    }
+
+    pub fn power(&self, settings: &Settings) -> Power {
+        self.power.unwrap_or(settings.power)
     }
 }
 
@@ -362,6 +820,8 @@ pub struct Advanced {
     /// the console's second core so too, slower for most games: what runs
     /// there is mostly what the first waits for.
     pub second_core: bool,
+    /// the vblanks coming as fast as the frame cap shows the game's pictures.
+    pub unlock_frame_rate: bool,
 }
 
 impl Default for Advanced {
@@ -409,6 +869,7 @@ impl Default for Advanced {
             crashed_shaders: String::new(),
             third_core: false,
             second_core: false,
+            unlock_frame_rate: false,
         }
     }
 }
@@ -507,6 +968,84 @@ pub fn config_dir() -> PathBuf {
     base.unwrap_or_else(|| ".".into()).join("pocket-native")
 }
 
+/// a resolution from the file, kept to the menu's 1 to 10 times.
+fn resolution<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(f32::deserialize(deserializer)?.max(1.0).min(10.0))
+}
+
+/// POCKET_NATIVE_DRIVERS, or drivers in the configuration directory: the
+/// Vulkan drivers, a folder each.
+pub fn drivers_dir() -> PathBuf {
+    std::env::var_os("POCKET_NATIVE_DRIVERS").map_or_else(|| config_dir().join("drivers"), PathBuf::from)
+}
+
+/// the Turnip the Android app carries, its folder once unpacked and its
+/// version, as Drivers.java has them.
+pub const BUILT_IN: &str = "turnip";
+pub const TURNIP: &str = "26.3.2";
+
+/// the Vulkan drivers to pick from, by folder name and as shown, as
+/// Drivers.java lists them: the system's, the Turnip the app carries, then
+/// the folders in the drivers folder with a meta.json.
+pub fn drivers(dir: &Path, built_in: bool) -> Vec<(String, String)> {
+    let listed = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| driver_name(name) && !(built_in && name == BUILT_IN) && dir.join(name).join("meta.json").is_file())
+            .collect();
+        names.sort();
+        names
+    };
+    let carried = carried_dir();
+    let carried_names = carried.as_deref().map(listed).unwrap_or_default();
+    let mut drivers = vec![("system".to_owned(), "System".to_owned())];
+    if built_in {
+        drivers.push((BUILT_IN.to_owned(), format!("Turnip {TURNIP} (built in)")));
+    }
+    if let Some(carried) = &carried {
+        drivers.extend(carried_names.iter().filter(|name| !dir.join(name).join("meta.json").is_file()).map(|name| (name.clone(), driver_label(&carried.join(name), name, "built in"))));
+    }
+    drivers.extend(listed(dir).into_iter().map(|name| (name.clone(), driver_label(&dir.join(&name), &name, "added"))));
+    drivers
+}
+
+/// the drivers the engine carries in its own folder, on Linux.
+pub fn carried_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    std::env::var_os("POCKET_NATIVE_CARRIED_DRIVERS").map(PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(|dir| dir.join("drivers")))
+}
+
+/// a driver's folder by name: one added, else one the engine carries.
+fn driver_folder(name: &str) -> PathBuf {
+    let added = drivers_dir().join(name);
+    match carried_dir().map(|dir| dir.join(name)) {
+        Some(carried) if !added.join("meta.json").is_file() && carried.join("meta.json").is_file() => carried,
+        _ => added,
+    }
+}
+
+/// what a driver's folder may be called.
+fn driver_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().enumerate().all(|(at, byte)| byte.is_ascii_alphanumeric() || byte == b'_' || (at > 0 && matches!(byte, b'.' | b'-')))
+}
+
+/// a driver's name and version from its meta.json, else its folder's name,
+/// marked as added or built in.
+fn driver_label(folder: &Path, name: &str, marked: &str) -> String {
+    let meta = std::fs::read(folder.join("meta.json")).ok().filter(|bytes| bytes.len() <= 1 << 16).and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let label = match meta.filter(serde_json::Value::is_object) {
+        Some(meta) => format!("{} {}", meta["name"].as_str().unwrap_or(name), meta["driverVersion"].as_str().unwrap_or("")),
+        None => name.to_owned(),
+    };
+    let label: String = label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!("{} ({marked})", label.trim().chars().take(60).collect::<String>())
+}
+
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
@@ -515,6 +1054,13 @@ pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
         }),
         Err(_) => T::default(),
     }
+}
+
+/// whether a game's settings name its language and its region, which the
+/// Android app's, holding only what was changed there, may not.
+pub fn told(path: &Path) -> (bool, bool) {
+    let file: toml::Table = std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    (file.contains_key("language"), file.contains_key("region"))
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) {
@@ -535,4 +1081,218 @@ pub fn write_safely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the layouts kept before there was a default: a game left in another
+    /// than the last one used has it as its own, and both files read back.
+    #[test]
+    fn a_file_from_the_app_may_not_name_the_region() {
+        let path = std::env::temp_dir().join(format!("pocket-native-told-{}.toml", std::process::id()));
+        assert_eq!(told(&path), (false, false));
+        std::fs::write(&path, "language = 5\n[advanced]\nnew3ds = false\n").unwrap();
+        assert_eq!(told(&path), (true, false));
+        save(&path, &GameSettings::default());
+        assert_eq!(told(&path), (true, true));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn layouts_from_before_a_default_stay() {
+        let mut settings: Settings = toml::from_str("layout = \"SideBySide\"\nswapped = true\n").unwrap();
+        let mut same: GameSettings = toml::from_str("layout = \"SideBySide\"\nswapped = true\n").unwrap();
+        let mut other: GameSettings = toml::from_str("layout = \"TopOnly\"\nswapped = false\n").unwrap();
+        settings.show_screens_of(&mut same);
+        assert!(same.screens.is_none() && settings.screens.layout == Layout::SideBySide && settings.screens.swapped);
+        settings.show_screens_of(&mut other);
+        assert!(other.screens.is_some() && settings.screens.layout == Layout::TopOnly && !settings.screens.swapped);
+        settings.screens.custom_upright = Some([Spot { x: 0.5, y: 0.25, size: 1.0, solid: 100 }; 2]);
+        settings.keep_screens(&mut other);
+        settings.default_screens = Some(Screens { filter: "crt/a \"b\".slangp".into(), ..Screens::default() });
+        let again: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(again.default_screens(), settings.default_screens());
+        let again: GameSettings = toml::from_str(&toml::to_string(&other).unwrap()).unwrap();
+        assert_eq!(again, other);
+    }
+
+    /// the drivers as Drivers.java lists them: the system's, the built-in
+    /// Turnip once, then folders with a meta.json by name, named by it or,
+    /// when it does not read, by the folder.
+    #[test]
+    fn drivers_are_listed_as_the_app_lists_them() {
+        let dir = std::env::temp_dir().join(format!("pn-drivers-{}", std::process::id()));
+        let meta = |folder: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("meta.json"), text).unwrap();
+        };
+        meta("turnip", r#"{"name": "Turnip (Pocket Native)", "driverVersion": "26.3.2"}"#);
+        meta("mesa-25", r#"{"name": "Mesa\nTurnip", "driverVersion": "25.1.0", "libraryName": "libvulkan_freedreno.so"}"#);
+        meta("broken", "{ not json");
+        meta("no-version", r#"{"libraryName": "vulkan.adreno.so"}"#);
+        meta(".incoming", r#"{"name": "half"}"#);
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        let listed = |built_in| drivers(&dir, built_in).into_iter().map(|(name, label)| format!("{name}: {label}")).collect::<Vec<_>>();
+        assert_eq!(listed(true), ["system: System", "turnip: Turnip 26.3.2 (built in)", "broken: broken (added)", "mesa-25: Mesa Turnip 25.1.0 (added)", "no-version: no-version (added)"]);
+        assert_eq!(listed(false)[4], "turnip: Turnip (Pocket Native) 26.3.2 (added)");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(listed(false), ["system: System"]);
+    }
+
+    /// the built-in Turnip as Drivers.java has it, which build.sh packs.
+    #[test]
+    fn the_built_in_turnip_is_the_apps() {
+        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../android/app/java/io/github/pocketnative/Drivers.java")).unwrap();
+        assert!(java.contains(&format!("String BUILT_IN = \"{BUILT_IN}\";")) && java.contains(&format!("String TURNIP = \"{TURNIP}\";")));
+    }
+
+    /// the renderer and driver go into settings.toml and back, as the
+    /// launcher writes them, and stay out of it until chosen, as 0.6.6 left
+    /// them.
+    #[test]
+    fn the_renderer_and_driver_are_saved() {
+        let path = std::env::temp_dir().join(format!("pn-settings-{}.toml", std::process::id()));
+        let settings = Settings { renderer: Some(Renderer::Vulkan), gpu_driver: Some("mesa-25".into()), ..Settings::default() };
+        save(&path, &settings);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("renderer = \"vulkan\"") && text.contains("gpu_driver = \"mesa-25\""), "{text}");
+        assert_eq!(load::<Settings>(&path), settings);
+        save(&path, &Settings::default());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("renderer") && !text.contains("gpu_driver"), "{text}");
+        assert_eq!(load::<Settings>(&path), Settings::default());
+        std::fs::remove_file(&path).unwrap();
+        let launcher: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"turnip\"\n").unwrap();
+        assert_eq!((launcher.renderer, launcher.gpu_driver.as_deref()), (Some(Renderer::Gles), Some("turnip")));
+        let old: Settings = toml::from_str("frame_cap = 30\nname = \"Red\"\n").unwrap();
+        assert_eq!((old.renderer, old.gpu_driver), (None, None));
+    }
+
+    /// Vulkan with the built-in Turnip by default in the Android app on an
+    /// Adreno 6xx to 8xx, OpenGL ES on any other GPU, older or unknown
+    /// Adrenos, off Android, and after Vulkan crashed there by default.
+    #[test]
+    fn the_defaults_go_by_platform_and_gpu() {
+        let (vulkan, gles, crashed) = (Defaults { renderer: Renderer::Vulkan, driver: BUILT_IN }, Defaults::default(), Defaults { renderer: Renderer::Gles, driver: BUILT_IN });
+        for (gpu, android) in [
+            ("Adreno (TM) 830 (OpenGL ES 3.2 V@0800.37)", vulkan),
+            ("Adreno (TM) 740", vulkan),
+            ("Adreno (TM) 642L", vulkan),
+            ("Adreno (TM) 610", vulkan),
+            ("Adreno (TM) 702", vulkan),
+            ("Adreno (TM) 540", gles),
+            ("Adreno (TM) 418", gles),
+            ("Adreno (TM) 950", gles),
+            ("Adreno (TM) 8300", gles),
+            ("Adreno X1-85", gles),
+            ("Adreno (TM) (OpenGL ES 3.2 V@0615.0)", gles),
+            ("Mali-G715-Immortalis MC11 (OpenGL ES 3.2 v1.r48p0)", gles),
+            ("Mali-G52 r1 (Panfrost)", gles),
+            ("PowerVR B-Series BXM-8-256", gles),
+            ("AMD Radeon RX 9070 XT (radeonsi, gfx1201, LLVM 20.1.2, DRM 3.64, 7.0.0-28-generic)", gles),
+            ("", gles),
+        ] {
+            assert_eq!(Defaults::of(true, gpu, false), android, "{gpu}");
+            assert_eq!(Defaults::of(false, gpu, false), gles, "{gpu}");
+            assert_eq!(Defaults::of(true, gpu, true), if android == vulkan { crashed } else { gles }, "{gpu}");
+        }
+        assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), vulkan);
+        assert_eq!(Defaults::with_vulkan(Some(PANVK), true), Defaults { renderer: Renderer::Gles, driver: PANVK });
+        assert!(panvk_draws_on("Mali-G52 r1 (Panfrost)"));
+        // with the engine carrying PanVK
+        let (panvk, panvk_gles) = (Defaults { renderer: Renderer::Vulkan, driver: PANVK }, Defaults { renderer: Renderer::Gles, driver: PANVK });
+        assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", false, || true), panvk);
+        assert_eq!(Defaults::on(false, "Mali-G52 r1 (Panfrost)", true, || true), panvk_gles);
+        assert_eq!(Defaults::on(false, "Mali-G31", false, || true), panvk_gles);
+        assert_eq!(Defaults::on(false, "AMD Radeon RX 9070 XT", false, || true), gles);
+        assert_eq!(Defaults::on(true, "Mali-G52", false, || true), gles);
+        for gpu in ["Mali-G52", "Mali-G31 (Panfrost)", "Mali-G52 MC2 (OpenGL ES 3.2 v1.r32p1)", "Adreno (TM) 740"] {
+            assert!(!panvk_draws_on(gpu), "{gpu}");
+        }
+    }
+
+    /// the renderer and driver as chosen, explicit ones from before kept,
+    /// else the device's; what starts by default and with which driver.
+    #[test]
+    fn chosen_values_go_over_the_defaults() {
+        let adreno = Defaults::of(true, "Adreno (TM) 830", false);
+        let crashed = Defaults::of(true, "Adreno (TM) 830", true);
+        let turnip = Some(Some(drivers_dir().join(BUILT_IN)));
+        let unchosen = Settings::default();
+        assert_eq!((unchosen.renderer(adreno), unchosen.gpu_driver(adreno)), (Renderer::Vulkan, BUILT_IN));
+        assert_eq!((unchosen.vulkan(adreno), unchosen.vulkan(crashed), unchosen.vulkan(Defaults::default())), (turnip.clone(), None, None));
+        let saved: Settings = toml::from_str("renderer = \"gles\"\ngpu_driver = \"system\"\n").unwrap();
+        assert_eq!((saved.renderer(adreno), saved.gpu_driver(adreno), saved.vulkan(adreno)), (Renderer::Gles, "system", None));
+        let vulkan: Settings = toml::from_str("renderer = \"vulkan\"\n").unwrap();
+        assert_eq!((vulkan.vulkan(adreno), vulkan.vulkan(crashed), vulkan.vulkan(Defaults::default())), (turnip.clone(), turnip, Some(None)));
+        let system: Settings = toml::from_str("renderer = \"vulkan\"\ngpu_driver = \"system\"\n").unwrap();
+        assert_eq!(system.vulkan(adreno), Some(None));
+        let added = Settings { gpu_driver: Some("mesa-25".into()), ..Settings::default() };
+        assert_eq!((added.vulkan(adreno), added.vulkan(Defaults::default())), (Some(Some(drivers_dir().join("mesa-25"))), None));
+    }
+
+    /// vulkan.starting left by a crash before a picture went up is OpenGL ES
+    /// by default from then on, said the start after only; one cleared by a
+    /// picture is nothing.
+    #[test]
+    fn a_crash_with_vulkan_by_default_is_kept() {
+        let dir = std::env::temp_dir().join(format!("pn-crashed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(crashed_in(&dir), Crashed::No);
+        starting_in(&dir);
+        started_in(&dir);
+        assert_eq!(crashed_in(&dir), Crashed::No);
+        starting_in(&dir);
+        // the process ends here, a picture never up
+        assert_eq!(crashed_in(&dir), Crashed::LastTime);
+        assert_eq!(Defaults::of(true, "Adreno (TM) 830", crashed_in(&dir) != Crashed::No).renderer, Renderer::Gles);
+        for _ in 0..2 {
+            assert_eq!(crashed_in(&dir), Crashed::Before);
+        }
+        let chosen = Settings { renderer: Some(Renderer::Vulkan), ..Settings::default() };
+        assert!(chosen.vulkan(Defaults::of(true, "Adreno (TM) 830", true)).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a mapping and controls saved before still load as they were, a key
+    /// from a later version left out rather than the whole file.
+    #[test]
+    fn mappings_saved_before_still_load() {
+        let game: GameSettings = toml::from_str("language = 1\n[buttons]\nA = \"Y\"\nStart = \"Off\"\nL = \"R\"\nZL = \"Z9\"\n").unwrap();
+        assert_eq!(game.buttons, BTreeMap::from([("A".to_owned(), Key::Y), ("Start".to_owned(), Key::Off), ("L".to_owned(), Key::R)]));
+        assert_eq!(game.language, 1);
+        let settings: Settings = toml::from_str("left_stick = \"Touch\"\nright_stick = \"CStick\"\ndpad = \"CirclePad\"\nbuttons = \"Xbox\"\n").unwrap();
+        assert_eq!((settings.left_stick, settings.right_stick, settings.dpad, settings.buttons), (Stick::Touch, RightStick::CStick, Dpad::CirclePad, Buttons::Xbox));
+        assert!(settings.mapping.is_empty() && settings.shortcuts.is_empty() && settings.left_dead_zone == 11);
+        let mut saved = Settings::default();
+        saved.mapping.insert("ZR".into(), Key::RightStickUp);
+        saved.shortcuts.insert("Swap".into(), vec!["Select+R1".into()]);
+        assert_eq!(toml::from_str::<Settings>(&toml::to_string(&saved).unwrap()).unwrap(), saved);
+    }
+
+    /// interpolation up to 30 or 60 fps from before is interpolation on,
+    /// with the cap raised to it, and the caps from before stay.
+    #[test]
+    fn interpolation_and_caps_saved_before_still_load() {
+        for (saved, interpolation, cap) in [
+            ("interpolate_to = 60\nframe_cap = 30\n", true, 60),
+            ("interpolate_to = 30\nframe_cap = 20\n", true, 30),
+            ("interpolate_to = 30\nframe_cap = 60\n", true, 60),
+            ("interpolate_to = 0\nframe_cap = 20\n", false, 20),
+            ("frame_cap = 60\n", false, 60),
+        ] {
+            let mut settings: Settings = toml::from_str(saved).unwrap();
+            settings.upgrade();
+            assert_eq!((settings.interpolation, settings.frame_cap, settings.interpolate_to), (interpolation, cap, 0), "{saved}");
+            // kept as this version keeps it, which loads the same again
+            let text = toml::to_string(&settings).unwrap();
+            assert!(!text.contains("interpolate_to"));
+            assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
+        }
+        let game: GameSettings = toml::from_str("frame_cap = 20\n").unwrap();
+        assert_eq!(game.frame_cap(&Settings::default()), 20);
+        assert_eq!(Settings::default().fast_forward, 2);
+    }
 }

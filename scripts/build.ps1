@@ -22,6 +22,7 @@ param(
 )
 if ($Precache) { $env:PN_PRECACHE = "1" }
 if ($GameOnly) { $env:PN_GAME_ONLY = "1" }
+$Bits = if ($Bit32) { "32" } else { "64" }
 
 $repo = Split-Path -Parent $PSScriptRoot
 $Host.UI.RawUI.WindowTitle = "Pocket Native"
@@ -77,6 +78,8 @@ function KeysFor($file) {
 # every game in a kit without them, builds in a container
 $recomp = Join-Path $repo "bin\3dsrecomp.exe"
 $native = (Test-Path -LiteralPath $recomp -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $repo "bin\aarch64\pocket-native") -PathType Leaf) -and $env:PROCESSOR_ARCHITECTURE -eq "AMD64"
+# the 32-bit line builds in the container, which carries the armv7 compiler
+if ($Bit32) { $native = $false }
 if ($native) {
     $zigName = "zig-windows-x86_64-0.13.0"
     $toolchain = Join-Path $repo "toolchain"
@@ -119,6 +122,7 @@ if ($native) {
         if ($gameKeys) { $arguments += @("--keys", $gameKeys) }
         if ($env:PN_PRECACHE) { $arguments += "--precache" }
         if ($env:PN_GAME_ONLY) { $arguments += "--game-only" }
+        if ($env:PN_EXTRAS) { $arguments += @("--extras", $env:PN_EXTRAS) }
         $env:RECOMP_TARGET = "aarch64-linux-gnu"; $env:CC = $zig; $env:RECOMP_A64 = "1"; $env:RECOMP_CFLAGS = "-DRECOMP_FASTMEM"
         & $recomp @arguments
         if ($LASTEXITCODE -ne 0) { $failed += $file }
@@ -178,7 +182,23 @@ foreach ($file in $Rom) {
         $mounts += @("-v", "$(Split-Path -Parent $gameKeys):/keys:ro")
         $arguments += "/keys/$(Split-Path -Leaf $gameKeys)"
     }
-    & $engine run --rm @mounts -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e BITS=$(if ($Bit32) { "32" } else { "64" }) -e "PN_PRECACHE=$env:PN_PRECACHE" -e "PN_GAME_ONLY=$env:PN_GAME_ONLY" `
+    # the picks as the container sees them, the game's folder at /rom
+    $picks = @()
+    if ($env:PN_EXTRAS -and (Test-Path -LiteralPath $env:PN_EXTRAS)) {
+        $dir = (Split-Path -Parent $file).TrimEnd('\') + '\'
+        $lines = @(Get-Content -LiteralPath $env:PN_EXTRAS -Encoding UTF8 | ForEach-Object {
+            $parts = $_ -split "`t"
+            if ($parts.Count -ge 3 -and $parts[2].StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $parts[2] = "/rom/" + $parts[2].Substring($dir.Length).Replace('\', '/')
+            }
+            $parts -join "`t"
+        })
+        $inside = Join-Path $Out ".work\extras-container.txt"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $inside) | Out-Null
+        [System.IO.File]::WriteAllLines($inside, [string[]]$lines)
+        $picks = @("-e", "PN_EXTRAS=/out/.work/extras-container.txt")
+    }
+    & $engine run --rm @mounts -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e "BITS=$Bits" -e "PN_PRECACHE=$env:PN_PRECACHE" -e "PN_GAME_ONLY=$env:PN_GAME_ONLY" @picks `
         $image bash /src/scripts/container/inside.sh @arguments
     if ($LASTEXITCODE -ne 0) { $failed += $file }
 }

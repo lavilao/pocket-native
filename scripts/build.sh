@@ -14,18 +14,22 @@
 # into roms/ports on the card.
 set -euo pipefail
 
+unset CDPATH
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+# a full path with links followed, as the container mounts its folder; older
+# Macs have no realpath
+absolute() { realpath "$1" 2>/dev/null || echo "$(cd "$(dirname "$1")" 2>/dev/null && pwd -P || dirname "$1")/$(basename "$1")"; }
 roms=() keys="" out="$repo/build" bits=64
 while [ $# -gt 0 ]; do
     case "$1" in
-        --keys) keys="$(realpath "$2")"; shift 2 ;;
-        --out) out="$(realpath -m "$2")"; shift 2 ;;
+        --keys) keys="$(absolute "$2")"; shift 2 ;;
+        --out) out="$(mkdir -p "$2" && cd "$2" && pwd -P)"; shift 2 ;;
         --precache) export PN_PRECACHE=1; shift ;;
         --game-only) export PN_GAME_ONLY=1; shift ;;
         --wait) trap 'code=$?; read -rp "press Enter to close " _ || true; exit $code' EXIT; shift ;;
         --32bit) bits=32; shift ;;
         -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
-        *) roms+=("$(realpath -m "$1")"); shift ;;
+        *) roms+=("$(absolute "$1")"); shift ;;
     esac
 done
 
@@ -40,7 +44,9 @@ pick() {
 }
 
 if [ ${#roms[@]} -eq 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-    mapfile -t roms < <(pick "Pick the games to build" "3DS games" "*.3ds *.cci *.cia *.zcci *.zcia *.3DS *.CCI *.CIA *.ZCCI *.ZCIA" many || true)
+    while IFS= read -r rom; do
+        [ -n "$rom" ] && roms+=("$rom")
+    done < <(pick "Pick the games to build" "3DS games" "*.3ds *.cci *.cia *.zcci *.zcia *.3DS *.CCI *.CIA *.ZCCI *.ZCIA" many || true)
     [ ${#roms[@]} -eq 0 ] && { echo "no game picked"; exit 2; }
 fi
 if [ ${#roms[@]} -eq 0 ]; then
@@ -53,25 +59,45 @@ done
 # a kit that carries its programs builds on this PC, with zig as its C
 # compiler, downloaded on the first build; what doesn't build there, or
 # every game in a kit without them, builds in a container
-native=""
-if [ -x "$repo/bin/3dsrecomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
-    case "$(uname -m)" in
-        x86_64) native=x86_64 zig_sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
-        aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+native="" system=linux recomp="$repo/bin/3dsrecomp"
+sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -c1-64; }
+if [ "$(uname -s)" = Darwin ]; then
+    # a Mac builds the recompiler from this source, with Rust's cargo, and
+    # takes the handhelds' engine from the release
+    system=macos recomp=""
+    if command -v cargo >/dev/null && echo "== building the recompiler, the first time takes a few minutes" &&
+        (cd "$repo" && cargo build -q --release --locked -p recomp3ds --bin 3dsrecomp); then
+        recomp="$repo/target/release/3dsrecomp"
+    fi
+    if [ -n "$recomp" ] && [ ! -f "$repo/bin/aarch64/pocket-native" ]; then
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -1)
+        echo "== downloading the handhelds' engine, Pocket Native $version, once"
+        mkdir -p "$repo/bin" && curl -fsSL "https://github.com/whovian64/pocket-native/releases/download/v$version/pocket-native-bin-$version-linux.tar.gz" | tar xz -C "$repo/bin" ||
+            echo "could not get it"
+    fi
+fi
+if [ -n "$recomp" ] && [ -x "$recomp" ] && [ -f "$repo/bin/aarch64/pocket-native" ]; then
+    case "$system-$(uname -m)" in
+        linux-x86_64) native=x86_64 zig_sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
+        linux-aarch64) native=aarch64 zig_sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+        macos-x86_64) native=x86_64 zig_sum=8b06ed1091b2269b700b3b07f8e3be3b833000841bae5aa6a09b1a8b4773effd ;;
+        macos-arm64) native=aarch64 zig_sum=46fae219656545dfaf4dce12fb4e8685cec5b51d721beee9389ab4194d43394c ;;
     esac
 fi
 fetch_zig() {
     echo "== downloading the C compiler, zig 0.13.0, once"
     local archive="$repo/toolchain/$zig_name.tar.xz"
     mkdir -p "$repo/toolchain" || return 1
-    curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive" && echo "$zig_sum  $archive" | sha256sum -c --quiet - ||
+    curl -fSL "https://ziglang.org/download/0.13.0/$zig_name.tar.xz" -o "$archive" && [ "$(sha256 "$archive")" = "$zig_sum" ] ||
         { rm -f "$archive"; echo "the download isn't the compiler it should be"; return 1; }
     rm -rf "$repo/toolchain/.part" && mkdir "$repo/toolchain/.part" && tar -xJf "$archive" -C "$repo/toolchain/.part" &&
         mv "$repo/toolchain/.part/$zig_name" "$repo/toolchain/" || return 1
     rm -rf "$archive" "$repo/toolchain/.part"
 }
+# the 32-bit line builds in the container, which carries the armv7 compiler
+[ "$bits" = 32 ] && native=""
 if [ -n "$native" ]; then
-    zig_name="zig-linux-$native-0.13.0"
+    zig_name="zig-$system-$native-0.13.0"
     zig="$repo/toolchain/$zig_name/zig"
     [ -x "$zig" ] || fetch_zig || native=""
 fi
@@ -84,7 +110,8 @@ keys_for() {
     for near in "$(dirname "$1")/aes_keys.txt" "$repo/aes_keys.txt"; do
         [ -f "$near" ] && { rom_keys="$near"; return; }
     done
-    if [[ "${1,,}" == *.cia || "${1,,}" == *.zcia ]] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    case "$1" in *.[cC][iI][aA]|*.[zZ][cC][iI][aA]) ;; *) return 0 ;; esac
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
         keys=$(pick "A .cia needs your console's aes_keys.txt, pick it" "aes_keys.txt" "aes_keys.txt *.txt" || true)
         rom_keys="$keys"
     fi
@@ -97,7 +124,7 @@ if [ -n "$native" ]; then
     for rom in "${roms[@]}"; do
         keys_for "$rom"
         RECOMP_TARGET=aarch64-linux-gnu CC="$zig" RECOMP_A64=1 RECOMP_CFLAGS=-DRECOMP_FASTMEM \
-            "$repo/bin/3dsrecomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} || failed+=("$rom")
+            "$recomp" kit "$rom" "$out" --kit "$repo" --work "$out/.work" ${rom_keys:+--keys "$rom_keys"} ${PN_PRECACHE:+--precache} ${PN_GAME_ONLY:+--game-only} ${PN_EXTRAS:+--extras "$PN_EXTRAS"} || failed+=("$rom")
     done
     roms=()
     if [ ${#failed[@]} -gt 0 ] && [ -n "$engine" ] && "$engine" info >/dev/null 2>&1; then
@@ -105,27 +132,36 @@ if [ -n "$native" ]; then
         roms=("${failed[@]}") failed=()
     fi
 elif [ -z "$engine" ]; then
-    echo "the build needs podman or docker"
+    [ "$system" = macos ] && echo "the build needs Rust (rustup.rs) or Docker" || echo "the build needs podman or docker"
     exit 1
 fi
 if [ ${#roms[@]} -gt 0 ]; then
-    image=pocket-native-build:$(sha256sum "$repo/scripts/container/Containerfile" | cut -c1-12)
+    image=pocket-native-build:$(sha256 "$repo/scripts/container/Containerfile" | cut -c1-12)
+    # an Arm Mac runs the x86 container, through Rosetta in Docker Desktop
+    platform=()
+    [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && platform=(--platform linux/amd64)
     if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
         echo "== making the build container, once"
-        "$engine" build -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
+        "$engine" build ${platform[@]+"${platform[@]}"} -f "$repo/scripts/container/Containerfile" -t "$image" "$repo/scripts/container"
     fi
     user=(--user "$(id -u):$(id -g)")
     [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 fi
-for rom in "${roms[@]}"; do
+for rom in ${roms[@]+"${roms[@]}"}; do
     mounts=(-v "$repo:/src:ro,Z" -v "$out/.work:/work" -v "$out:/out" -v "$(dirname "$rom"):/rom:ro,Z")
+    # the picks as the container sees them, the game's folder at /rom
+    picks=()
+    if [ -n "${PN_EXTRAS:-}" ] && [ -f "$PN_EXTRAS" ]; then
+        awk -F'\t' -v OFS='\t' -v d="$(dirname "$rom")/" 'index($3, d) == 1 { $3 = "/rom/" substr($3, length(d) + 1) } 1' "$PN_EXTRAS" > "$out/.work/extras-container.txt"
+        picks=(-e PN_EXTRAS=/out/.work/extras-container.txt)
+    fi
     args=("/rom/$(basename "$rom")")
     keys_for "$rom"
     if [ -n "$rom_keys" ]; then
         mounts+=(-v "$(dirname "$rom_keys"):/keys:ro")
         args+=("/keys/$(basename "$rom_keys")")
     fi
-    "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e BITS="$bits" -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" \
+    "$engine" run --rm ${platform[@]+"${platform[@]}"} "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work -e BITS="$bits" -e PN_PRECACHE="${PN_PRECACHE:-}" -e PN_GAME_ONLY="${PN_GAME_ONLY:-}" ${picks[@]+"${picks[@]}"} \
         "$image" bash /src/scripts/container/inside.sh "${args[@]}" || failed+=("$rom")
 done
 bash "$repo/scripts/update.sh" --check || true

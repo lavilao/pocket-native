@@ -1,5 +1,7 @@
 //! the PICA200's shader units, which run both vertex and geometry shaders.
 
+use serde::{Deserialize, Serialize};
+
 pub mod isa;
 mod batch;
 #[cfg(feature = "gles")]
@@ -49,10 +51,13 @@ pub const ZERO: Vec4 = [0.0; 4];
 pub const TEMP_START: Vec4 = [0.0, 0.0, 0.0, 1.0];
 
 /// shader state that persists between vertices.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ShaderUnit {
+    #[serde(with = "zakuro_common::serial::big")]
     pub program: Box<[u32; PROGRAM_SIZE]>,
+    #[serde(with = "zakuro_common::serial::big")]
     pub descriptors: Box<[u32; DESCRIPTOR_SIZE]>,
+    #[serde(with = "zakuro_common::serial::big")]
     pub float_uniforms: Box<[Vec4; FLOAT_UNIFORMS]>,
     pub int_uniforms: [[u8; 4]; 4],
     pub bool_uniforms: u16,
@@ -61,14 +66,20 @@ pub struct ShaderUnit {
     /// upload cursors, driven by the command list.
     pub program_write_offset: usize,
     pub descriptor_write_offset: usize,
+    /// the uploads went in from the start of each memory at one go, as a
+    /// title uploads a shader binary whole.
+    program_from_start: bool,
+    descriptors_from_start: bool,
     float_uniform_index: usize,
     float_uniform_component: usize,
     float_uniform_wide: bool,
     float_uniform_staging: [u32; 4],
     /// the program decoded, none since it or its descriptors changed.
+    #[serde(skip)]
     decoded: Option<Arc<Program>>,
     /// programs decoded before, by fingerprint. titles upload the program
     /// again each time they switch shaders, often the same few.
+    #[serde(skip)]
     decoded_before: HashMap<u64, Arc<Program>>,
 }
 
@@ -89,6 +100,8 @@ impl ShaderUnit {
             entry_point: 0,
             program_write_offset: 0,
             descriptor_write_offset: 0,
+            program_from_start: true,
+            descriptors_from_start: true,
             float_uniform_index: 0,
             float_uniform_component: 0,
             float_uniform_wide: false,
@@ -102,6 +115,16 @@ impl ShaderUnit {
         for &word in words {
             self.upload_program(word);
         }
+    }
+
+    pub fn set_program_offset(&mut self, offset: usize) {
+        self.program_from_start = offset == 0 || self.program_from_start && offset == self.program_write_offset;
+        self.program_write_offset = offset;
+    }
+
+    pub fn set_descriptor_offset(&mut self, offset: usize) {
+        self.descriptors_from_start = offset == 0 || self.descriptors_from_start && offset == self.descriptor_write_offset;
+        self.descriptor_write_offset = offset;
     }
 
     pub fn upload_program(&mut self, word: u32) {
@@ -149,6 +172,12 @@ impl ShaderUnit {
     /// until it is prepared.
     pub fn inputs_read(&self) -> u16 {
         self.decoded.as_ref().map_or(u16::MAX, |program| program.inputs)
+    }
+
+    /// the on/off uniforms the program's flow reads, one bit each, none
+    /// until it is prepared.
+    pub fn switches_read(&self) -> u16 {
+        self.decoded.as_ref().map_or(0, |program| program.switches)
     }
 
     /// a hash of the program and its descriptors, the same for the same
@@ -396,20 +425,30 @@ impl Op {
 
 /// a shader unit's program, decoded once to be run on every vertex.
 pub struct Program {
-    ops: Box<[Op]>,
+    ops: Ops,
     /// the input registers anything reads and the output registers
     /// anything writes, one bit each.
     inputs: u16,
     outputs: u16,
     /// a hash of the words it came from, which the GPU keeps programs by.
     fingerprint: u64,
+    /// the on/off uniforms its flow instructions read, one bit each.
+    pub(crate) switches: u16,
+    /// the key of the shader binary the title uploaded, as a title's shader
+    /// list knows it: FNV-1a over the program and descriptors it sent.
+    pub(crate) key: Option<u64>,
 }
 
 impl Program {
     fn decode(unit: &ShaderUnit) -> Program {
-        let ops: Box<[Op]> = unit.program.iter().map(|&word| Op::decode(Instruction(word), &unit.descriptors)).collect();
-        let (mut inputs, mut outputs) = (0u16, 0u16);
-        for op in ops.iter() {
+        let used = unit.program.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
+        let decode = |&word: &u32| Op::decode(Instruction(word), &unit.descriptors);
+        let ops = Ops { ops: unit.program[..used].iter().map(decode).collect(), zero: decode(&0) };
+        let (mut inputs, mut outputs, mut switches) = (0u16, 0u16, 0u16);
+        for op in ops.ops.iter().chain((used < PROGRAM_SIZE).then_some(&ops.zero)) {
+            if matches!(op.opcode, OpCode::CallU | OpCode::IfU | OpCode::JmpU) {
+                switches |= 1 << op.instruction.bool_index();
+            }
             let sources = match op.opcode {
                 OpCode::Mad | OpCode::MadI => 3,
                 OpCode::Mova | OpCode::Cmp => 2,
@@ -425,7 +464,36 @@ impl Program {
                 outputs |= 1 << op.destination;
             }
         }
-        Program { ops, inputs, outputs, fingerprint: unit.fingerprint() }
+        let key = (unit.program_from_start && unit.descriptors_from_start).then(|| {
+            let words = unit.program[..unit.program_write_offset].iter().chain(&unit.descriptors[..unit.descriptor_write_offset]);
+            words.flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
+        });
+        Program { ops, inputs, outputs, fingerprint: unit.fingerprint(), switches, key }
+    }
+}
+
+/// a program's ops up to its last word that isn't zero, every word after
+/// it the one zero op. titles fill a few hundred of the 4096.
+struct Ops {
+    ops: Box<[Op]>,
+    zero: Op,
+}
+
+impl Ops {
+    fn len(&self) -> usize {
+        PROGRAM_SIZE
+    }
+}
+
+impl std::ops::Index<usize> for Ops {
+    type Output = Op;
+
+    fn index(&self, at: usize) -> &Op {
+        match self.ops.get(at) {
+            Some(op) => op,
+            None if at < PROGRAM_SIZE => &self.zero,
+            None => panic!("op {at} past the program"),
+        }
     }
 }
 

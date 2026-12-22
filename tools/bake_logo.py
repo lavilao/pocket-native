@@ -9,7 +9,8 @@ The colour logo is the first, the monochrome one the second. Writes:
                                 monochrome logo for the handheld's screens
     assets/logo/colour.rgba     u16 width, u16 height, then RGBA, for the kit
     assets/logo/pocket-native.png
-    scripts/android/res/mipmap-*/ic_launcher.png and ic_launcher_foreground.png,
+    assets/logo/pocket-native.ico, for the Windows kit
+    android/app/res/mipmap-*/ic_launcher.png and ic_launcher_foreground.png,
                                 the adaptive icon's logo
 """
 import struct
@@ -47,7 +48,7 @@ def main(colour_png, mono_png):
     (out / "colour.rgba").write_bytes(struct.pack("<HH", *small.size) + small.tobytes())
     sized(colour, 512).save(out / "pocket-native.png", optimize=True)
     for density, side in ANDROID.items():
-        folder = ROOT / "scripts" / "android" / "res" / f"mipmap-{density}"
+        folder = ROOT / "android" / "app" / "res" / f"mipmap-{density}"
         folder.mkdir(parents=True, exist_ok=True)
         square(colour, side).save(folder / "ic_launcher.png", optimize=True)
         # 108 dp, the logo filling the middle 72 dp a launcher shows
@@ -59,3 +60,5 @@ def main(colour_png, mono_png):
 
 if __name__ == "__main__":
     main(*sys.argv[1:3])
+    from bake_desktop_icons import main as bake_desktop_icons
+    bake_desktop_icons()

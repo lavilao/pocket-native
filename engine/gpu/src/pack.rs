@@ -26,6 +26,13 @@ pub enum Hashing {
 }
 
 /// a texture pack, its pictures by the hash of the texture each replaces.
+/// the DDS and KTX pictures of the last pack opened, which aren't read.
+static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn unread() -> usize {
+    UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
@@ -113,6 +120,7 @@ impl Pack {
                 }
             }
         }
+        UNREAD.store(other_formats, std::sync::atomic::Ordering::Relaxed);
         if other_formats > 0 {
             log::warn!("{other_formats} pictures of the texture pack in {} are DDS or KTX, which are not read, only PNG", dir.display());
         }
@@ -563,7 +571,7 @@ fn etc1_colors(block: u64) -> [[[u8; 3]; 4]; 2] {
 
 /// a PNG as RGBA8 rows from the top, turned over when stored from the
 /// bottom, halved down to kept, with its smaller sizes after it.
-fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
+pub(crate) fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 1 << 30 });
     decoder.set_transformations(png::Transformations::normalize_to_color8());

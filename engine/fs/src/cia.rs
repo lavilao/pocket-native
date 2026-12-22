@@ -146,6 +146,34 @@ impl Cia {
         Ok(Cia { title_id, version, contents })
     }
 
+    /// the title id and version the CIA's TMD names, and where the TMD's
+    /// body starts and the contents.
+    fn tmd(data: &[u8]) -> Result<(u64, u16, u64, u64), FsError> {
+        let r = Reader::new(data);
+        let align = |n: u64| n.next_multiple_of(ALIGN);
+        let certificates = r.u32(0x08)? as u64;
+        let ticket = r.u32(0x0C)? as u64;
+        let tmd_size = r.u32(0x10)? as u64;
+        let tmd_offset = align(align(align(HEADER_SIZE as u64) + certificates) + ticket);
+        let contents_offset = align(tmd_offset + tmd_size);
+
+        let tmd = r.at(tmd_offset as usize)?;
+        // the signature's size goes by its type, padded to 64 bytes
+        let signature = match tmd.u32_be(0)? & 0xFFFF {
+            0x0000 | 0x0003 => 4 + 0x200 + 0x3C,
+            0x0001 | 0x0004 => 4 + 0x100 + 0x3C,
+            0x0002 | 0x0005 => 4 + 0x3C + 0x40,
+            _ => return Err(FsError::BadCia("unknown TMD signature type")),
+        };
+        let body = tmd.at(signature)?;
+        Ok((body.u64_be(0x4C)?, body.u16_be(0x9C)?, tmd_offset + signature as u64, contents_offset))
+    }
+
+    /// the title id and version of any CIA, an update's or DLC's too.
+    pub fn title(data: &[u8]) -> Result<(u64, u16), FsError> {
+        Cia::tmd(data).map(|(id, version, ..)| (id, version))
+    }
+
     /// a game's CIA, which has its executable as content 0, decrypted.
     pub fn parse_from(image: &crate::RomImage) -> Result<Cia, FsError> {
         Self::read_from(image)?.as_game()

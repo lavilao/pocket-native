@@ -35,7 +35,7 @@ fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
 /// reach services, which load code, or that nothing implements stop the
 /// code, and the step runs them.
 pub fn in_place(number: u32) -> bool {
-    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
+    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27..=0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x52..=0x56)
 }
 
 /// runs one supervisor call, the other cores told when it changed a thread.
@@ -97,31 +97,47 @@ fn run(system: &mut System, number: u32) {
         0x25 => wait_synchronization_n(system),
         0x27 => duplicate_handle(system),
         0x28 => get_system_tick(system),
+        0x29 => get_handle_info(system),
         0x2A => get_system_info(system),
         0x2B => get_process_info(system),
         0x2D => connect_to_port(system),
         0x32 => send_sync_request(system),
+        0x33 => open_process(system),
         0x35 => get_process_id(system),
         0x37 => get_thread_id(system),
         0x38 => get_resource_limit(system),
         0x39 => get_resource_limit_limit_values(system),
         0x3A => get_resource_limit_current_values(system),
+        // GetThreadContext, a stub on the console too
+        0x3B => system.cpu.regs[0] = 0xF8C0_07F4,
         0x3C => svc_break(system),
         0x3D => output_debug_string(system),
-        // cache maintenance.
-        0x54..=0x56 => {
+        // cache maintenance, InvalidateProcessDataCache, Store and Flush.
+        // memory is coherent for us, but a store or flush says the title's
+        // CPU wrote there, which the GPU may have read before
+        0x52..=0x54 => {
+            let (addr, len) = (system.cpu.regs[1], system.cpu.regs[2]);
+            match number {
+                0x52 => system.sync_gpu_from(addr, len, "invalidate"),
+                _ => zakuro_gpu::journal::note(addr, len),
+            }
             system.cpu.regs[0] = 0;
         }
+        0x55 | 0x56 => {
+            system.cpu.regs[0] = 0;
+        }
+        0x70 => control_process_memory(system),
         _ => {
-            log::warn!(
-                "unimplemented svc 0x{number:02X} at 0x{:08X} (r0={:08X} r1={:08X} r2={:08X} r3={:08X})",
-                system.cpu.current_pc(),
-                system.cpu.regs[0],
-                system.cpu.regs[1],
-                system.cpu.regs[2],
-                system.cpu.regs[3],
-            );
-            system.unimplemented_svcs.insert(number);
+            if system.unimplemented_svcs.insert(number) {
+                log::warn!(
+                    "unimplemented svc 0x{number:02X} at 0x{:08X} (r0={:08X} r1={:08X} r2={:08X} r3={:08X})",
+                    system.cpu.current_pc(),
+                    system.cpu.regs[0],
+                    system.cpu.regs[1],
+                    system.cpu.regs[2],
+                    system.cpu.regs[3],
+                );
+            }
             system.cpu.regs[0] = errors::UNIMPLEMENTED.0;
         }
     }
@@ -385,6 +401,11 @@ fn unmap_memory_block(system: &mut System) {
     if let Some(object) = system.kernel.resolve(handle) {
         if let Some(KObject::SharedMemory(block)) = system.kernel.objects.get(object) {
             let size = block.size;
+            // no more interrupts posted there, one posted to it unmapped spun
+            // forever: Dragon Quest VII
+            if block.name == "GSP" && system.services.gsp.shared_memory_address == addr {
+                system.services.gsp.shared_memory_address = 0;
+            }
             system.memory.unmap(addr, size);
         }
     }
@@ -813,6 +834,9 @@ fn arbitrate_address(system: &mut System) {
     };
     thread.status = ThreadStatus::WaitArbiter;
     thread.wait_syscall = Some(WaitSyscall::ArbitrateAddress);
+    if let Some(at) = thread.wakeup_at {
+        system.kernel.timeout_at(at);
+    }
     system.kernel.reschedule_pending = true;
 }
 
@@ -880,27 +904,17 @@ fn wait_synchronization_n(system: &mut System) {
         return;
     };
 
-    let states: Vec<bool> = objects
-        .iter()
-        .map(|&object| system.kernel.is_signaled(object, thread_id))
-        .collect();
-    let satisfied = if wait_all {
-        states.iter().all(|&s| s)
-    } else {
-        states.iter().any(|&s| s)
-    };
+    let signaled = |object: &ObjectId| system.kernel.is_signaled(*object, thread_id);
+    let satisfied = if wait_all { objects.iter().all(signaled).then_some(0) } else { objects.iter().position(signaled) };
 
-    if satisfied {
-        let index = if wait_all {
+    if let Some(index) = satisfied {
+        if wait_all {
             for &object in &objects {
                 system.kernel.acquire_public(object, thread_id);
             }
-            0
         } else {
-            let index = states.iter().position(|&s| s).unwrap();
             system.kernel.acquire_public(objects[index], thread_id);
-            index
-        };
+        }
         system.cpu.regs[0] = 0;
         system.cpu.regs[1] = index as u32;
         return;
@@ -1025,11 +1039,25 @@ fn get_system_tick(system: &mut System) {
     // the call itself takes this long on the console, two in a row read
     // ticks this far apart. a title spinning on the clock until a frame's
     // time is up would otherwise spin many times longer
-    system.cpu.cycles += SYSTEM_TICK_COST;
+    let now = system.cpu.cycles;
+    system.cpu.cycles += tick_cost(&mut system.kernel.spins[crate::dual::core() as usize], now);
 }
 
 /// ticks between two svcGetSystemTick calls in a row on the console.
-const SYSTEM_TICK_COST: u64 = 150;
+pub(crate) const SYSTEM_TICK_COST: u64 = 150;
+
+/// reads this close in a row, the code doing little but read the clock, take
+/// longer each, for the code's wait to be over in fewer of them.
+const SPIN_GAP: u64 = 4096;
+const SPINNING: u32 = 32;
+const SPIN_COST: u64 = 2048;
+
+/// the ticks a clock read at now takes, given the core's last read and how
+/// many came that close in a row, which it moves on.
+pub(crate) fn tick_cost(spin: &mut (u64, u32), now: u64) -> u64 {
+    *spin = (now, if now.saturating_sub(spin.0) < SPIN_GAP { spin.1.saturating_add(1) } else { 0 });
+    if spin.1 >= SPINNING { SPIN_COST } else { SYSTEM_TICK_COST }
+}
 
 /// ticks an arbiter signal that wakes nobody takes on the console.
 const IDLE_SIGNAL_COST: u64 = 1614;
@@ -1069,6 +1097,28 @@ fn get_system_info(system: &mut System) {
 }
 
 /// svcGetProcessInfo, r1 = process handle, r2 = type.
+/// svcGetHandleInfo, r1 = a handle, r2 = what of it: 0 the tick a process
+/// began at, the title's where its clock starts, 1 how many hold it, 2 and
+/// 0x32107 nothing, as on the console.
+fn get_handle_info(system: &mut System) {
+    let (handle, kind) = (system.cpu.regs[1], system.cpu.regs[2]);
+    let Some(object) = system.kernel.resolve(handle) else {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        return;
+    };
+    let value = match kind {
+        0 | 2 | 0x32107 => 0,
+        1 => system.kernel.objects.holders(object).saturating_sub(1),
+        _ => {
+            system.cpu.regs[0] = errors::INVALID_ENUM_VALUE.0;
+            return;
+        }
+    };
+    system.cpu.regs[0] = 0;
+    system.cpu.regs[1] = value;
+    system.cpu.regs[2] = 0;
+}
+
 fn get_process_info(system: &mut System) {
     let kind = system.cpu.regs[2];
     let value: u64 = match kind {
@@ -1085,6 +1135,38 @@ fn get_process_info(system: &mut System) {
     system.cpu.regs[0] = 0;
     system.cpu.regs[1] = value as u32;
     system.cpu.regs[2] = (value >> 32) as u32;
+}
+
+/// svcOpenProcess, r1 = a process's id, its handle there after. the title is
+/// the only one, mods with code of their own ask for it.
+fn open_process(system: &mut System) {
+    if system.cpu.regs[1] != system.kernel.process_id {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        return;
+    }
+    let object = system.kernel.objects.insert(KObject::Process);
+    let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "Process");
+    system.cpu.regs[0] = 0;
+    system.cpu.regs[1] = handle;
+}
+
+/// svcControlProcessMemory, r0 = process, r1 = addr0, r2 = addr1, r3 = size,
+/// r4 = operation, r5 = permission. only the one that changes what may be
+/// done with pages, which mods have their own code run and write with.
+fn control_process_memory(system: &mut System) {
+    let [_, addr, _, size, operation, permission] = std::array::from_fn(|index| system.cpu.regs[index]);
+    let permission = Permission::from_bits_truncate(permission & 0x7);
+    system.cpu.regs[0] = if operation & MEMOP_OP_MASK != MEMOP_PROTECT {
+        log::warn!("svcControlProcessMemory operation {operation} at 0x{addr:08X} isn't there");
+        errors::UNIMPLEMENTED.0
+    } else if (addr | size) & PAGE_MASK != 0 {
+        errors::MISALIGNED_SIZE.0
+    } else if system.memory.protect(addr, size, permission) {
+        log::info!("the code changes what 0x{size:X} bytes of memory at 0x{addr:08X} may be used for, {permission:?}");
+        0
+    } else {
+        errors::INVALID_ADDRESS.0
+    };
 }
 
 fn get_process_id(system: &mut System) {
@@ -1228,6 +1310,20 @@ mod tests {
         };
         let first = read();
         assert_eq!(read() - first, SYSTEM_TICK_COST);
+    }
+
+    /// the title's own process began where its clock starts, and a kind
+    /// the console doesn't know is refused.
+    #[test]
+    fn handle_info_of_the_process() {
+        let mut system = System::new(crate::Config::default());
+        let mut ask = |kind: u32| {
+            system.cpu.regs[1..3].copy_from_slice(&[0xFFFF_8001, kind]);
+            dispatch(&mut system, 0x29);
+            (system.cpu.regs[0], system.cpu.regs[1])
+        };
+        assert_eq!(ask(0), (0, 0));
+        assert_eq!(ask(3).0, errors::INVALID_ENUM_VALUE.0);
     }
 
     /// the second core catching up behind the first reads the first's

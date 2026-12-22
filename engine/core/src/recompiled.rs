@@ -7,11 +7,14 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use zakuro_cpu::{Bus, Cpu, Exit};
 
+use crate::kernel::svc::SYSTEM_TICK_COST;
+use crate::live::Taken;
 use crate::memory::Memory;
 use crate::System;
 
@@ -38,6 +41,10 @@ pub struct Library {
     /// it starts over when that is behind.
     placings: AtomicU64,
     seen: [AtomicU64; 3],
+    /// the functions the interpreter runs instead, whose code changed, and
+    /// whether there are any.
+    taken: RwLock<Taken>,
+    any_taken: AtomicBool,
 }
 
 // SAFETY: each core reads and fills its own found only; the code's tables
@@ -91,8 +98,21 @@ struct Machine<'a> {
     event: Option<u64>,
     /// an svc the code ran had the step do more, which the code left for.
     left: bool,
-    /// the code went on after an svc it ran.
-    went_on: bool,
+    /// how many svcs the code ran and went on after, added to the
+    /// library's count when the run is over.
+    went_on: u64,
+    /// the core's clock floor, the first tick the step has something to do
+    /// at, and the gpu's finished work and other cores' wakes, which clock
+    /// reads in the code go by.
+    core: u8,
+    floor: u64,
+    due: u64,
+    gpu_done: *const AtomicUsize,
+    /// where those reads were, for the system's history.
+    notes: [u32; crate::HISTORY_LENGTH],
+    noted: usize,
+    /// the core's last clock read and how many came that close in a row.
+    spin: (u64, u32),
 }
 
 /// # Safety
@@ -247,8 +267,35 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             ctx.exit = EXIT_SVC;
             return;
         }
+        // a clock read with nothing due that the step would see to first,
+        // its time on the console taken off the budget
+        if number == 0x28 && ctx.budget > SYSTEM_TICK_COST as i32 && log::max_level() < log::LevelFilter::Trace {
+            let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
+            let now = machine.cycles + ran;
+            let mut spin = machine.spin;
+            let cost = crate::kernel::svc::tick_cost(&mut spin, now);
+            if now + cost < machine.due
+                && ctx.budget > cost as i32
+                && machine.gpu_done.as_ref().is_none_or(|done| done.load(Ordering::Acquire) == 0)
+                && !crate::dual::kicked(machine.core)
+            {
+                let tick = now.max(machine.floor);
+                ctx.r[0] = tick as u32;
+                ctx.r[1] = (tick >> 32) as u32;
+                machine.spin = spin;
+                machine.ran += ran;
+                machine.cycles = now + cost;
+                ctx.budget -= cost as i32;
+                machine.budget = ctx.budget;
+                machine.went_on += 1;
+                machine.notes[machine.noted % crate::HISTORY_LENGTH] = ctx.r[15] | ctx.thumb as u32;
+                machine.noted += 1;
+                return;
+            }
+        }
         let system = &mut *machine.system;
         crate::dual::acquire(system);
+        noted(machine, system);
         // as far as the step goes, the code stopped at the svc
         let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         machine.ran += ran;
@@ -265,8 +312,7 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             Some((budget, event)) => {
                 ctx.budget = budget.min(i32::MAX as u64) as i32;
                 machine.event = event;
-                machine.went_on = true;
-                machine.library.in_place.fetch_add(1, Ordering::Relaxed);
+                machine.went_on += 1;
             }
             None => {
                 // the step does the rest, the event looked at already
@@ -276,8 +322,31 @@ unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
             }
         }
         machine.budget = ctx.budget;
+        (machine.floor, machine.due, machine.spin) =
+            (system.kernel.clock_floor, due(system, machine.event, machine.deadline), system.kernel.spins[machine.core as usize]);
         crate::dual::release(system);
     }
+}
+
+/// the first tick of a frame's end, an audio frame, the event, the deadline
+/// or a preemption, none while the profiler samples every svc.
+fn due(system: &System, event: Option<u64>, deadline: Option<u64>) -> u64 {
+    if system.profile.is_some() {
+        return 0;
+    }
+    let due = system.next_frame_boundary.min(system.next_audio_frame).min(system.next_preempt);
+    due.min(event.unwrap_or(u64::MAX)).min(deadline.unwrap_or(u64::MAX))
+}
+
+/// puts the clock reads the code made into the system's history, and how
+/// close in a row they came into its kernel.
+fn noted(machine: &mut Machine, system: &mut System) {
+    for i in machine.noted.saturating_sub(crate::HISTORY_LENGTH)..machine.noted {
+        system.history[system.history_index] = machine.notes[i % crate::HISTORY_LENGTH];
+        system.history_index = (system.history_index + 1) % crate::HISTORY_LENGTH;
+    }
+    machine.noted = 0;
+    system.kernel.spins[machine.core as usize] = machine.spin;
 }
 
 static HOST: Host = Host { read8, read16, read32, write8, write16, write32, interpret, lookup, svc };
@@ -313,7 +382,9 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 impl Library {
     /// a library 3dsrecomp built.
     pub fn open(path: &Path) -> Result<Library, String> {
-        recomp_abi::Library::open(path).map(Library::new)
+        let code = recomp_abi::Library::open(path)?;
+        code.set_shared(crate::dual::enabled(1) || crate::dual::enabled(2));
+        Ok(Library::new(code))
     }
 
     /// the code linked into the program.
@@ -326,6 +397,22 @@ impl Library {
         self.code.needs_fastmem()
     }
 
+    /// the stamp of the code mods it was built with and the patch of what
+    /// they changed, none for a library built with none.
+    pub fn code_mods(&self) -> Option<(u64, &[u8])> {
+        self.code.code_mods()
+    }
+
+    /// whether the library lists the modules it was built from.
+    pub fn knows_modules(&self) -> bool {
+        self.code.knows_modules()
+    }
+
+    /// the hash of the module called name the library was built from.
+    pub fn module_hash(&self, name: &str) -> Option<u64> {
+        self.code.module_hash(name)
+    }
+
     fn new(code: recomp_abi::Library) -> Library {
         Library {
             code,
@@ -334,9 +421,46 @@ impl Library {
             found: [Library::nothing_found(), Library::nothing_found(), Library::nothing_found()],
             placings: AtomicU64::new(0),
             seen: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            taken: RwLock::default(),
+            any_taken: AtomicBool::new(false),
         }
     }
 
+    /// whether the library says which code its functions came from.
+    pub fn knows_code(&self) -> bool {
+        self.code.knows_code()
+    }
+
+    /// leaves the functions with code in changed to the interpreter, also
+    /// the ones it has already or them alone, and how many it has then.
+    /// none of the library's code may be running.
+    pub(crate) fn take_out(&self, changed: &[std::ops::Range<u32>], also: bool) -> Result<usize, String> {
+        let mut taken = self.taken.write().unwrap_or_else(PoisonError::into_inner);
+        let mut homes = self.code.homes(changed);
+        if also {
+            if homes.is_subset(taken.homes()) {
+                return Ok(taken.homes().len());
+            }
+            homes.extend(taken.homes());
+        }
+        let (count, before) = (homes.len(), taken.homes().len());
+        let done = taken.set(&self.code, homes);
+        self.any_taken.store(!taken.codes.is_empty(), Ordering::Release);
+        self.placings.fetch_add(1, Ordering::Release);
+        if count != before {
+            log::log!(if also { log::Level::Debug } else { log::Level::Info }, "{count} functions changed since the game was built, the interpreter runs them");
+        }
+        done.map(|()| count)
+    }
+
+    /// whether the library has code for address that is taken out.
+    pub fn taken_out(&self, address: u32) -> bool {
+        self.any_taken.load(Ordering::Acquire) && self.code.lookup(address).is_some_and(|code| self.is_taken(code))
+    }
+
+    fn is_taken(&self, code: Code) -> bool {
+        self.taken.read().unwrap_or_else(PoisonError::into_inner).codes.contains(&(code as usize))
+    }
 
     /// every slot of found empty, an address no code starts at in each.
     fn nothing_found() -> Box<[Found]> {
@@ -374,7 +498,10 @@ impl Library {
         match slot.get() {
             (seen, code) if seen == address => code,
             _ => {
-                let code = self.code.lookup(address);
+                let mut code = self.code.lookup(address);
+                if self.any_taken.load(Ordering::Acquire) {
+                    code = code.filter(|&code| !self.is_taken(code));
+                }
                 slot.set((address, code));
                 code
             }
@@ -394,6 +521,11 @@ impl Library {
         if base != 0 {
             log::info!("recompiled code for {name} runs at 0x{base:08X}");
         }
+    }
+
+    /// forgets the code found for addresses, for memory replaced whole.
+    pub fn forget(&self) {
+        self.placings.fetch_add(1, Ordering::Release);
     }
 
     /// runs recompiled code from the cpu's pc for about budget instructions,
@@ -440,9 +572,28 @@ impl Library {
         float_mode(system.cpu.vfp.fpscr);
         // everything the code reaches of the system goes through this one
         // pointer from here, until the run is over
+        let (floor, due, spin) = (system.kernel.clock_floor, due(system, event, deadline), system.kernel.spins[crate::dual::core() as usize]);
+        let gpu_done = system.gpu_queue.as_ref().map_or(std::ptr::null(), |queue| &*queue.finished as *const AtomicUsize);
         let system: *mut System = system;
-        let mut machine =
-            Machine { system, library: self, pending: None, cycles, budget, ran: 0, deadline, event, left: false, went_on: false };
+        let mut machine = Machine {
+            system,
+            library: self,
+            pending: None,
+            cycles,
+            budget,
+            ran: 0,
+            deadline,
+            event,
+            left: false,
+            went_on: 0,
+            core: crate::dual::core(),
+            floor,
+            due,
+            gpu_done,
+            notes: [0; crate::HISTORY_LENGTH],
+            noted: 0,
+            spin,
+        };
         ctx.user = &mut machine as *mut Machine as *mut c_void;
 
         // the other cores may have the system while the code runs, which
@@ -473,7 +624,7 @@ impl Library {
             }
             match ctx.exit {
                 EXIT_SVC => break Stop::Svc(ctx.svc),
-                EXIT_BUDGET if machine.went_on && ctx.budget == machine.budget => break Stop::Declined,
+                EXIT_BUDGET if machine.went_on != 0 && ctx.budget == machine.budget => break Stop::Declined,
                 EXIT_BUDGET => break Stop::Left,
                 _ => {}
             }
@@ -482,6 +633,11 @@ impl Library {
             // SAFETY: as above
             unsafe { crate::dual::acquire(&mut *system) };
         }
+        if machine.went_on != 0 {
+            self.in_place.fetch_add(machine.went_on, Ordering::Relaxed);
+        }
+        // SAFETY: as above
+        noted(&mut machine, unsafe { &mut *system });
 
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };

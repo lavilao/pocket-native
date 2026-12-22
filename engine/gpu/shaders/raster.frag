@@ -54,6 +54,7 @@ layout(constant_id = 28) const uint DEPTH_MODE = 0u;
 // without when they are off. it masks the rest as hardware.rs masks the
 // constants, so the two draw the same
 layout(constant_id = 29) const uint DYNAMIC = 0u;
+// what a program can't reach the generator leaves out with the WITH_ switches
 
 layout(set = 0, binding = 0) uniform sampler2D texture0;
 layout(set = 0, binding = 1) uniform sampler2D texture1;
@@ -62,6 +63,12 @@ layout(set = 0, binding = 2) uniform sampler2D texture2;
 layout(set = 0, binding = 3) uniform sampler2D alpha0;
 layout(set = 0, binding = 4) uniform sampler2D alpha1;
 layout(set = 0, binding = 5) uniform sampler2D alpha2;
+#if WITH_CUBE
+layout(set = 0, binding = 6) uniform samplerCube cube0;
+#endif
+#if WITH_SHADOW_WRITE
+layout(binding = 0, r32ui) uniform uimage2D shadow_map;
+#endif
 
 struct Light {
     vec4 specular0;
@@ -111,6 +118,7 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     uvec4 fog;
 };
 
+#if WITH_DYNAMIC
 // a combiner stage's source, operand, combiner and scale registers, the
 // pipeline's constants or, generic, the draw's
 uvec4 stage_registers(uint stage, uvec4 constants) {
@@ -120,14 +128,14 @@ uvec4 stage_registers(uint stage, uvec4 constants) {
     uvec4 registers = tev[stage * 2u];
     return uvec4(registers.x & 0x0FFF0FFFu, registers.y & 0x00777FFFu, registers.z & 0x000F000Fu, tev[stage * 2u + 1u].x & 0x00030003u);
 }
+#endif
 
 layout(std430, set = 0, binding = 4) readonly buffer Tables {
     // 24 tables of 256 entries, a value and the step to the next, then the
     // procedural texture's noise, color map and alpha map, 128 entries
     // each, and its 256 colors and their steps, two pairs an entry, then
-    // the fog's 128, a value and a step. sized, not unsized: some GLSL
-    // compilers (PowerVR UniFlex) crash compiling dynamic indexing into
-    // an unsized uniform array, and the size is fixed by the formats above
+    // the fog's 128, a value and a step
+    // sized: the PowerVR GE8320's compiler fails on an unsized array
     vec2 tables[7680];
 };
 
@@ -149,30 +157,28 @@ vec4 unpack_color(uint value) {
     return unpackUnorm4x8(value);
 }
 
-// a texture unit's sample, with v = 0 at the bottom row as the PICA has it
-// and the border color outside the texture where the unit clamps to it. a
-// unit reading a drawn buffer in place has its rows the other way up. the
-// texture configuration constant tells, bit 16 on for each unit in place
-// and bit 20 for each that never clamps to the border, the generic pipeline
-// reads both from the unit
+// a unit's sample coordinates, with v = 0 at the bottom row as the PICA has
+// it. a unit reading a drawn buffer in place has its rows the other way up.
+// the texture configuration constant tells, bit 16 on for each unit in
+// place, the generic pipeline reads it from the unit
 vec2 sample_st(uint unit, vec2 uv) {
-    uint config = units[unit].x;
     bool in_place = DYNAMIC != 0u ? (units[unit].z & 1u) != 0u : (TEXTURE_CONFIG & (0x10000u << unit)) != 0u;
-    // precise as the combiners are. the coordinate itself the driver may
-    // still interpolate a hair apart from one shader to another
     vec2 st = vec2(uv.x, in_place ? uv.y : 1.0 - uv.y);
     return st;
 }
 
-// a unit's sample from the values main already fetched. selection only, no
-// texture call: texture() needs implicit derivatives, which are undefined
-// outside uniform flow, and some drivers (PowerVR) refuse to compile it
-// under a branch at all, so every fetch happens unconditionally in main.
+// a texture unit's sample from the fetches main already made, with the
+// border color outside the texture where the unit clamps to it and the
+// alpha samplers where the unit has its alpha apart. selection only: every
+// texture() call happens unconditionally in main, because the implicit
+// derivatives it needs are undefined under a branch, and the PowerVR
+// GE8320's compiler refuses a program with texture() inside one
 vec4 sample_unit(uint unit, vec2 uv, vec4 t0, vec4 t1, vec4 t2, vec4 a0, vec4 a1, vec4 a2) {
     uint config = units[unit].x;
     uint wrap_t = (config >> 8) & 7u;
     uint wrap_s = (config >> 12) & 7u;
     vec2 st = sample_st(unit, uv);
+#if WITH_BORDER
     if (DYNAMIC != 0u || (TEXTURE_CONFIG & (0x100000u << unit)) == 0u) {
         bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
         bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
@@ -180,18 +186,34 @@ vec4 sample_unit(uint unit, vec2 uv, vec4 t0, vec4 t1, vec4 t2, vec4 a0, vec4 a1
             return unpack_color(units[unit].y);
         }
     }
+#endif
+#if WITH_APART
     // bit 24 on for each unit with its alpha apart
     if (DYNAMIC != 0u ? units[unit].w != 0u : (TEXTURE_CONFIG & (0x1000000u << unit)) != 0u) {
-        return unit == 0u ? a0 : unit == 1u ? a1 : a2;
+        if (unit == 0u) {
+            return a0;
+        } else if (unit == 1u) {
+            return a1;
+        }
+        return a2;
     }
-    return unit == 0u ? t0 : unit == 1u ? t1 : t2;
+#endif
+    if (unit == 0u) {
+        return t0;
+    } else if (unit == 1u) {
+        return t1;
+    }
+    return t2;
 }
 
+#if WITH_LIGHTING
 precise float lookup(uint table, uint entry, float delta) {
     vec2 value = tables[table * 256u + entry];
     return value.x + value.y * delta;
 }
+#endif
 
+#if WITH_PROCTEX
 // a procedural texture map read at a coordinate from 0 to 1
 precise float proctex_lookup(uint map, float coordinate) {
     float at = coordinate * 128.0;
@@ -313,7 +335,9 @@ precise vec4 procedural(vec2 uv) {
     }
     return color;
 }
+#endif
 
+#if WITH_LIGHTING
 precise vec3 rotate(vec4 q, vec3 v) {
     vec3 inner = cross(q.xyz, v);
     return v + 2.0 * cross(q.xyz, inner + v * q.w);
@@ -321,6 +345,43 @@ precise vec3 rotate(vec4 q, vec3 v) {
 
 precise float quantize(float c) {
     return floor(clamp(c, 0.0, 1.0) * 255.0) / 255.0;
+}
+
+// one of a light's lookups, each written out rather than kept in an array
+// the loop over it indexes: the PowerVR GE8320's compiler fails on that
+float light_value(uvec4 l, uint table, vec3 normal, vec3 norm_view, vec3 light_vector, vec3 half_unit, vec3 spot, vec3 tangent, bool two_sided, uint config) {
+    if (l.x == 0u) {
+        return 1.0;
+    }
+    float result = 0.0;
+    switch (l.y) {
+        case 0u: result = dot(normal, half_unit); break;
+        case 1u: result = dot(norm_view, half_unit); break;
+        case 2u: result = dot(normal, norm_view); break;
+        case 3u: result = dot(light_vector, normal); break;
+        case 4u: result = dot(light_vector, spot); break;
+        case 5u:
+            if (config == 8u) {
+                float along = dot(normal, half_unit);
+                result = dot(half_unit - normal * along, tangent);
+            }
+            break;
+        default: break;
+    }
+    uint entry;
+    float delta;
+    if (l.z != 0u) {
+        result = two_sided ? abs(result) : max(result, 0.0);
+        float e = clamp(floor(result * 256.0), 0.0, 255.0);
+        entry = uint(e);
+        delta = result * 256.0 - e;
+    } else {
+        // the signed index wraps into the upper half of the table
+        float e = clamp(floor(result * 128.0), -128.0, 127.0);
+        entry = uint(int(e)) & 0xFFu;
+        delta = result * 128.0 - e;
+    }
+    return uintBitsToFloat(l.w) * lookup(table, entry, delta);
 }
 
 // what fragment lighting leaves in the primary and secondary colors
@@ -381,247 +442,13 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
             distance = lookup(DISTANCE + number, uint(entry), place * 256.0 - entry);
         }
 
-        // unrolled: a local array indexed in a loop is a known crash
-        // trigger for some GLSL compilers (PowerVR UniFlex), and the
-        // seven lookups have constant bounds so this is free
-        float v0 = 1.0;
-        {
-            uvec4 l = lookups[0];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v0 = uintBitsToFloat(l.w) * lookup(DISTRIBUTION0, entry, delta);
-            }
-        }
-        float v1 = 1.0;
-        {
-            uvec4 l = lookups[1];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v1 = uintBitsToFloat(l.w) * lookup(DISTRIBUTION1, entry, delta);
-            }
-        }
-        float v2 = 1.0;
-        {
-            uvec4 l = lookups[2];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v2 = uintBitsToFloat(l.w) * lookup(FRESNEL, entry, delta);
-            }
-        }
-        float v3 = 1.0;
-        {
-            uvec4 l = lookups[3];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v3 = uintBitsToFloat(l.w) * lookup(REFLECT_RED, entry, delta);
-            }
-        }
-        float v4 = 1.0;
-        {
-            uvec4 l = lookups[4];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v4 = uintBitsToFloat(l.w) * lookup(REFLECT_GREEN, entry, delta);
-            }
-        }
-        float v5 = 1.0;
-        {
-            uvec4 l = lookups[5];
-            if (l.x != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v5 = uintBitsToFloat(l.w) * lookup(REFLECT_BLUE, entry, delta);
-            }
-        }
-        float v6 = 1.0;
-        {
-            uvec4 l = lookups[6];
-            if (l.x != 0u && (flags & 32u) != 0u) {
-                float result = 0.0;
-                switch (l.y) {
-                    case 0u: result = dot(normal, half_unit); break;
-                    case 1u: result = dot(norm_view, half_unit); break;
-                    case 2u: result = dot(normal, norm_view); break;
-                    case 3u: result = dot(light_vector, normal); break;
-                    case 4u: result = dot(light_vector, light.spot.xyz); break;
-                    case 5u:
-                        if (config == 8u) {
-                            float along = dot(normal, half_unit);
-                            result = dot(half_unit - normal * along, tangent);
-                        }
-                        break;
-                    default: break;
-                }
-                uint entry;
-                float delta;
-                if (l.z != 0u) {
-                    result = two_sided ? abs(result) : max(result, 0.0);
-                    float e = clamp(floor(result * 256.0), 0.0, 255.0);
-                    entry = uint(e);
-                    delta = result * 256.0 - e;
-                } else {
-                    float e = clamp(floor(result * 128.0), -128.0, 127.0);
-                    entry = uint(int(e)) & 0xFFu;
-                    delta = result * 128.0 - e;
-                }
-                v6 = uintBitsToFloat(l.w) * lookup(SPOTLIGHT + number, entry, delta);
-            }
-        }
+        float v0 = light_value(lookups[0], DISTRIBUTION0, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v1 = light_value(lookups[1], DISTRIBUTION1, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v2 = light_value(lookups[2], FRESNEL, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v3 = light_value(lookups[3], REFLECT_RED, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v4 = light_value(lookups[4], REFLECT_GREEN, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v5 = light_value(lookups[5], REFLECT_BLUE, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config);
+        float v6 = (flags & 32u) != 0u ? light_value(lookups[6], SPOTLIGHT + number, normal, norm_view, light_vector, half_unit, light.spot.xyz, tangent, two_sided, config) : 1.0;
 
         float spot = v6;
         float red = v3;
@@ -674,7 +501,9 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     diffuse_out = vec4(quantize(diffuse_sum.r), quantize(diffuse_sum.g), quantize(diffuse_sum.b), quantize(diffuse_sum.a));
     specular_out = vec4(quantize(specular_sum.r), quantize(specular_sum.g), quantize(specular_sum.b), quantize(specular_sum.a));
 }
+#endif
 
+#if WITH_DYNAMIC
 precise vec3 color_operand(vec4 s, uint operand) {
     switch (operand) {
         case 0x1u: return vec3(1.0) - s.rgb;
@@ -754,7 +583,9 @@ float scale_factor(uint raw) {
     uint s = raw & 3u;
     return s == 1u ? 2.0 : s == 2u ? 4.0 : 1.0;
 }
+#endif
 
+#if WITH_ALPHA_TEST
 bool compare(uint function, float value, float reference) {
     switch (function) {
         case 0u: return false;
@@ -767,7 +598,9 @@ bool compare(uint function, float value, float reference) {
         default: return value >= reference;
     }
 }
+#endif
 
+#if WITH_DYNAMIC
 // a source's value for a combiner stage
 vec4 source_value(uint s, vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4], vec4 previous, vec4 held, vec4 constant) {
     switch (s) {
@@ -839,13 +672,45 @@ void combine_stage(
         }
     }
 }
+#endif
+
+#if WITH_SHADOW
+// a shadow map's word keeps a depth in its top 24 bits, the light let
+// through in front of it in its low 8 (alpha): none where the depth is at
+// or in front of z
+float shadow_texel(ivec2 at, highp uint z) {
+    if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(texture0, 0)))) {
+        return 1.0;
+    }
+    uvec4 bytes = uvec4(texelFetch(texture0, at, 0) * 255.0 + 0.5);
+    highp uint depth = bytes.r << 16 | bytes.g << 8 | bytes.b;
+    return depth <= z ? 0.0 : float(bytes.a) / 255.0;
+}
+
+// the light at uv, the four texels nearest compared with w's depth and
+// blended. unit 0's shadow register, bit 0 leaves uv undivided by w, the
+// rest a bias taken off the depth
+float shadow(highp vec2 uv, highp float w) {
+    uint config = fog.y;
+    if ((config & 1u) == 0u) {
+        uv /= w;
+    }
+    highp uint z = uint(max(0, int(min(abs(w), 1.0) * 16777215.0) - int(config & 0xFFFFFEu)));
+    bool in_place = (TEXTURE_CONFIG & 0x10000u) != 0u;
+    highp vec2 at = vec2(textureSize(texture0, 0)) * vec2(uv.x, in_place ? uv.y : 1.0 - uv.y) - 0.5;
+    highp vec2 low = floor(at);
+    vec2 f = at - low;
+    ivec2 i = ivec2(low);
+    return mix(mix(shadow_texel(i, z), shadow_texel(i + ivec2(1, 0), z), f.x), mix(shadow_texel(i + ivec2(0, 1), z), shadow_texel(i + ivec2(1, 1), z), f.x), f.y);
+}
+#endif
 
 #ifdef WRITES_DEPTH
 // what the GPU shaded maps z/w itself, which the clipper got exactly.
 // precise as the combiners are. built so only for a w-buffer and for a
 // depth map the viewport can't hold, the rest leave depth to the
 // rasterizer, which lets the GPU skip what is hidden before shading it
-float fragment_depth() {
+highp float fragment_depth() {
     precise float depth = in_depth;
     uint depth_mode = DYNAMIC != 0u ? flags.x : DEPTH_MODE;
     if ((depth_mode & 2u) != 0u) {
@@ -858,8 +723,45 @@ float fragment_depth() {
 }
 #else
 // the viewport mapped the depth as the PICA does
-float fragment_depth() {
+highp float fragment_depth() {
     return gl_FragCoord.z;
+}
+#endif
+
+#if WITH_SHADOW_WRITE
+// a shadow map keeps the nearest depth, and where something nearer lets
+// light through, the least light let through, dimmed by how far in front
+// of the depth it is
+// the image holds the word as the color's bytes in memory order, reversed
+highp uint swapped(highp uint word) {
+    return word << 24 | (word & 0xFF00u) << 8 | (word >> 8) & 0xFF00u | word >> 24;
+}
+
+void shadow_write(uint light) {
+    highp uint depth = uint(fragment_depth() * 16777215.0);
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    highp uint old = imageLoad(shadow_map, at).x;
+    for (int tries = 0; tries < 64; tries++) {
+        highp uint word = swapped(old);
+        highp uint kept = word >> 8;
+        if (depth >= kept) {
+            return;
+        }
+        highp uint next = depth << 8 | (word & 0xFFu);
+        if (light != 0u) {
+            highp float through = float(light) / (uintBitsToFloat(fog.z) + uintBitsToFloat(fog.w) * float(depth) / float(kept));
+            uint dimmed = uint(clamp(through, 0.0, 255.0));
+            if (dimmed >= (word & 0xFFu)) {
+                return;
+            }
+            next = word & 0xFFFFFF00u | dimmed;
+        }
+        highp uint seen = imageAtomicCompSwap(shadow_map, at, old, swapped(next));
+        if (seen == old) {
+            return;
+        }
+        old = seen;
+    }
 }
 #endif
 
@@ -878,37 +780,92 @@ void main() {
     float bias0 = float(int(units[0].z) >> 16) / 256.0;
     float bias1 = float(int(units[1].z) >> 16) / 256.0;
     float bias2 = float(int(units[2].z) >> 16) / 256.0;
+#if WITH_UNIT0
     bool projected = DYNAMIC != 0u ? ((units[0].x >> 28) & 7u) == 3u : (TEXTURE_CONFIG & 0x10000000u) != 0u;
     vec2 st0 = sample_st(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
+#else
+    vec2 st0 = in_texcoords01.xy;
+#endif
+#if WITH_UNIT1
     vec2 st1 = sample_st(1u, in_texcoords01.zw);
+#else
+    vec2 st1 = in_texcoords01.zw;
+#endif
+#if WITH_UNIT2
     vec2 st2 = sample_st(2u, (texture_config & (1u << 13)) != 0u ? in_texcoords01.zw : in_texcoord2);
+#else
+    vec2 st2 = in_texcoord2;
+#endif
+#if WITH_UNIT0
+#if WITH_CUBE
+    // a cube map, its face picked by set 0's s, t and w
+    vec4 t0 = texture(cube0, vec3(in_texcoords01.xy, in_view.w), bias0);
+#elif WITH_SHADOW
+    vec4 t0 = vec4(0.0);
+#else
     vec4 t0 = texture(texture0, st0, bias0);
+#endif
+#else
+    vec4 t0 = vec4(0.0);
+#endif
+#if WITH_UNIT1
     vec4 t1 = texture(texture1, st1, bias1);
+#else
+    vec4 t1 = vec4(0.0);
+#endif
+#if WITH_UNIT2
     vec4 t2 = texture(texture2, st2, bias2);
+#else
+    vec4 t2 = vec4(0.0);
+#endif
+#if WITH_APART
     vec4 a0 = vec4(t0.rgb, texture(alpha0, st0, bias0).r);
     vec4 a1 = vec4(t1.rgb, texture(alpha1, st1, bias1).r);
     vec4 a2 = vec4(t2.rgb, texture(alpha2, st2, bias2).r);
+#else
+    vec4 a0 = t0;
+    vec4 a1 = t1;
+    vec4 a2 = t2;
+#endif
+#if WITH_UNIT0
     if ((texture_config & 1u) != 0u) {
+#if WITH_SHADOW
+        // a shadow map, set 0's w the depth its texels are compared with
+        textures[0] = vec4(shadow(in_texcoords01.xy, in_view.w));
+#elif WITH_CUBE
+        textures[0] = t0;
+#else
+        // a projected unit 0 divides its coordinates by set 0's w
         textures[0] = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy, t0, t1, t2, a0, a1, a2);
+#endif
     }
+#endif
+#if WITH_UNIT1
     if ((texture_config & 2u) != 0u) {
         textures[1] = sample_unit(1u, in_texcoords01.zw, t0, t1, t2, a0, a1, a2);
     }
+#endif
+#if WITH_UNIT2
     if ((texture_config & 4u) != 0u) {
         textures[2] = sample_unit(2u, (texture_config & (1u << 13)) != 0u ? in_texcoords01.zw : in_texcoord2, t0, t1, t2, a0, a1, a2);
     }
+#endif
+#if WITH_PROCTEX
     if ((texture_config & (1u << 10)) != 0u) {
         uint set = min((texture_config >> 8) & 3u, 2u);
         textures[3] = procedural(set == 0u ? in_texcoords01.xy : (set == 1u ? in_texcoords01.zw : in_texcoord2));
     }
+#endif
 
     // without fragment lighting both are zero: Xenoblade's glow blends
     // towards red by the primary one
     vec4 fragment_primary = vec4(0.0);
     vec4 fragment_secondary = vec4(0.0);
+#if WITH_LIGHTING
     if (LIGHTING != 0u) {
         shade(textures, fragment_primary, fragment_secondary);
     }
+#endif
 
     vec4 previous = primary;
     // the buffer lags a stage behind, the first stage reads zero, the second
@@ -938,15 +895,22 @@ void main() {
     // rounds to the other side of a byte
     precise vec4 color = floor(previous * 255.0);
     uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;
+#if WITH_ALPHA_TEST
     if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {
         discard;
     }
+#endif
+#if WITH_SHADOW_WRITE
+    shadow_write(uint(color.g));
+    return;
+#endif
     // the fog, by the fragment's depth through its table, the table's factor
     // of the color and the rest of the fog's, which the alpha test came
     // before. 5 turns it on, 7 is gas
     // known when built, as the rest of the update register, so programs
     // without it leave it and its table out
     uint fog_mode = DYNAMIC != 0u ? misc.x : UPDATE;
+#if WITH_FOG
     if ((fog_mode & 7u) == 5u) {
         float depth = fragment_depth();
         precise float index = ((fog_mode & 0x10000u) != 0u ? 1.0 - depth : depth) * 128.0;
@@ -956,6 +920,7 @@ void main() {
         vec3 fog_color = vec3(fog.x & 0xFFu, (fog.x >> 8) & 0xFFu, (fog.x >> 16) & 0xFFu);
         color.rgb = floor(factor * color.rgb + (1.0 - factor) * fog_color);
     }
+#endif
     precise vec4 written = color / 255.0;
     // what nothing reads, as the alpha test constant tells, leaves as zero
     if ((ALPHA_TEST & 0x100u) != 0u) {

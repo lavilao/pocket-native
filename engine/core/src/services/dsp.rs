@@ -1,5 +1,7 @@
 //! dsp::DSP, the audio DSP.
 
+use serde::{Deserialize, Serialize};
+
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
@@ -66,7 +68,7 @@ mod layout {
     pub const UNKNOWN_14: u16 = 0xAC5C;
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct DspState {
     pub component_loaded: bool,
     pub running: bool,
@@ -82,9 +84,12 @@ pub struct DspState {
     voices: super::dsp_voices::Voices,
     mixer: super::dsp_mixer::Mixer,
     /// what came out of the speakers since the frontend last took it.
+    #[serde(skip)]
     pub output: Vec<[i16; 2]>,
     /// the thread mixing frames, when there is one.
+    #[serde(skip)]
     sound_thread: Option<SoundThread>,
+    #[serde(skip)]
     pub(crate) aac: super::dsp_aac::Aac,
 }
 
@@ -94,8 +99,12 @@ const MAX_OUTPUT: usize = 32_768;
 /// the DSP's mixing on a thread of its own, as the console's DSP mixes
 /// beside its CPU: a frame goes out to it once the voices played it, which
 /// is all a title reads back, and comes back mixed by the next.
+/// a frame's voices, what the title made of the mixes it processes, and the
+/// mixer's levels.
+type Job = (Vec<super::dsp_voices::VoiceMix>, [Option<super::dsp_voices::QuadFrame>; 2], super::dsp_mixer::Levels);
+
 struct SoundThread {
-    jobs: std::sync::mpsc::Sender<(Vec<super::dsp_voices::VoiceMix>, super::dsp_mixer::Levels)>,
+    jobs: std::sync::mpsc::Sender<Job>,
     frames: std::sync::mpsc::Receiver<super::dsp_voices::Frame>,
     /// the region the frame out on the thread is played into, when one is.
     out: Option<u32>,
@@ -106,11 +115,11 @@ pub fn start_sound_thread(dsp: &mut DspState) {
     if dsp.sound_thread.is_some() {
         return;
     }
-    let (jobs, receiver) = std::sync::mpsc::channel::<(Vec<super::dsp_voices::VoiceMix>, super::dsp_mixer::Levels)>();
+    let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
     let (done, frames) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("sound".into()).spawn(move || {
-        for (mixing, levels) in receiver {
-            if done.send(super::dsp_mixer::final_mix(&super::dsp_voices::mix(&mixing), levels)).is_err() {
+        for (mixing, processed, levels) in receiver {
+            if done.send(super::dsp_mixer::final_from(&mixing, processed, levels)).is_err() {
                 return;
             }
         }
@@ -148,6 +157,11 @@ fn play(dsp: &mut DspState, frame: &super::dsp_voices::Frame) {
 }
 
 impl DspState {
+    /// the sound thread before's, with no frame in flight.
+    pub(crate) fn take_host(&mut self, before: &mut DspState) {
+        self.sound_thread = before.sound_thread.take();
+    }
+
     fn reset_pipes(&mut self) {
         for pipe in &mut self.pipes {
             pipe.clear();
@@ -405,13 +419,16 @@ pub fn advance(system: &mut System) {
     dsp.mixer.read_config(&mut system.memory, mixer, read);
     // the mixes a title processes itself go through its memory now, the
     // rest can be mixed while it goes on
-    if let Some(thread) = dsp.sound_thread.as_mut().filter(|_| !dsp.mixer.uses_aux()) {
-        if thread.jobs.send((mixing, dsp.mixer.levels())).is_ok() {
+    let processed = dsp.mixer.exchange(&mut system.memory, mixer, read, &mixing);
+    let levels = dsp.mixer.levels();
+    if let Some(thread) = dsp.sound_thread.as_mut() {
+        if thread.jobs.send((mixing, processed, levels)).is_ok() {
             thread.out = Some(1 - read);
         }
         return;
     }
-    let frame = dsp.mixer.finish(&mut system.memory, mixer, read, super::dsp_voices::mix(&mixing));
+    let frame = super::dsp_mixer::final_from(&mixing, processed, levels);
+    super::dsp_mixer::write_final(&mut system.memory, mixer, 1 - read, &frame);
     play(dsp, &frame);
 }
 

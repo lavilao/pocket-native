@@ -2,6 +2,7 @@
 //! the layout of the screens, the overlay and presenting.
 
 use super::*;
+use super::filter;
 use std::ffi::{c_char, CStr, OsStr};
 
 type SdlGetError = unsafe extern "C" fn() -> *const c_char;
@@ -175,6 +176,49 @@ pub(super) static SECOND_STRETCHED: std::sync::atomic::AtomicBool = std::sync::a
 /// for none.
 pub(super) static TOP_CROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// how the screens are drawn where a layout overlaps them: how solid the top
+/// one and the bottom one are, 1 for not see-through, and an area each is
+/// drawn in again, smaller, beside the big one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub solid: [f32; 2],
+    pub again: [Option<[i32; 4]>; 2],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { solid: [1.0; 2], again: [None; 2] }
+    }
+}
+
+static LOOK: std::sync::Mutex<Look> = std::sync::Mutex::new(Look { solid: [1.0; 2], again: [None; 2] });
+
+pub fn set_look(look: Look) {
+    *LOOK.lock().unwrap() = look;
+}
+
+/// the filter over the screens and a name for it, none for none, and the
+/// name of one that didn't build.
+static FILTER: std::sync::Mutex<Option<(String, Arc<crate::preset::Preset>)>> = std::sync::Mutex::new(None);
+static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_filter(filter: Option<(String, Arc<crate::preset::Preset>)>) {
+    *FILTER.lock().unwrap() = filter;
+}
+
+/// notes whether a filter could be used, for the log and filter_failed.
+pub fn set_filter_failed(name: &str, error: Option<&str>) {
+    if let Some(error) = error {
+        log::warn!("filter {name}: {error}");
+    }
+    *FAILED.lock().unwrap() = error.map(|_| name.to_owned());
+}
+
+/// whether the filter of that name was tried and can't be used.
+pub fn filter_failed(name: &str) -> bool {
+    FAILED.lock().unwrap().as_deref() == Some(name)
+}
+
 /// cuts that much of the top screen's width off each side, 0.1 for the 4:3
 /// middle of its 5:3, the area it is shown in the part that is left.
 pub fn set_top_crop(each_side: f32) {
@@ -282,6 +326,34 @@ pub(super) static PANEL_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// panel is portrait under a mainline kernel, as ROCKNIX's are. -1 unknown.
 pub(super) static PANEL_ORIENTATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub(super) static PANEL_SLACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// the display's refresh rate, its highest where it can change, in
+/// thousandths of a hertz, 0 while not known.
+static REFRESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// the frame rate the display was asked for, in thousandths of a hertz, 0
+/// for none.
+static FRAME_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// the display's refresh rate, as KMS's mode, the Wayland window's display
+/// or the app says it, its highest where it can change.
+pub fn refresh_rate() -> Option<f64> {
+    let rate = REFRESH.load(std::sync::atomic::Ordering::Relaxed);
+    (rate > 0).then(|| rate as f64 / 1000.0)
+}
+
+pub fn set_refresh_rate(rate: f64) {
+    REFRESH.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// asks the display for so many refreshes a second, 0 for whatever it
+/// likes, which an app's window takes up.
+pub fn ask_frame_rate(rate: f64) {
+    FRAME_RATE.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn asked_frame_rate() -> f64 {
+    FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+}
 
 /// the panel's refresh period, and how long before its refresh the last
 /// picture was handed over, when one was since the last call.
@@ -509,6 +581,7 @@ impl Kms {
         }
         let refresh = mode.clock as f64 * 1000.0 / (mode.htotal as f64 * mode.vtotal as f64);
         log::info!("panel {}x{} at {refresh:.3} Hz", mode.hdisplay, mode.vdisplay);
+        set_refresh_rate(refresh);
         if (50.0..70.0).contains(&refresh) {
             PANEL_PERIOD.store((1e9 / refresh) as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -710,6 +783,11 @@ impl Kms {
 /// with the phone changes it. Width and height packed, 0 until set.
 pub(super) static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// whether a panel has been laid out yet, layout_size a stand-in before.
+pub fn laid_out() -> bool {
+    LAYOUT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 pub fn layout_size() -> (u32, u32) {
     match LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
         0 => (640, 480),
@@ -734,6 +812,11 @@ pub(super) fn set_layout(panel: (i32, i32)) {
     let (width, height) = layout_for(panel);
     LAYOUT.store((width as u64) << 32 | height as u64, std::sync::atomic::Ordering::Relaxed);
     LAYOUT_SCALE.store((panel.0 as f32 / width as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    // a panel wider than 5:3 may widen, the programs the start prepares
+    // from the game's list made able to as well
+    if width * 3 > height * 5 {
+        crate::shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     log::info!("screens laid out in {width}x{height}");
 }
 
@@ -810,8 +893,9 @@ impl Fit {
 
 pub(super) enum Part {
     Cursor { x: i32, y: i32 },
-    /// a screen's buffer, the top one's version when it is interpolated.
-    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<u64> },
+    /// a screen's buffer, the top one's version and the present's time when
+    /// it is interpolated.
+    Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)>, mid: Option<glow::Texture> },
     Pixels { index: usize, pixels: Vec<u8>, width: u32, height: u32, area: [i32; 4], smooth: bool },
     Overlay(Arc<crate::Overlay>),
 }
@@ -820,21 +904,17 @@ pub(super) enum Part {
 /// they come and kept by their id, in space's size from where fit starts.
 /// SAFETY: on the GL thread, with the panel's framebuffer bound
 pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay: &crate::Overlay, height: i32, fit: Fit, space: (i32, i32)) -> Result<(), String> {
-    let (program, array, vertices, indices) = match panel.overlay {
+    let (program, array) = match panel.overlay {
         Some(made) => made,
         None => {
             let program = link(gl, OVERLAY_VERTEX_SOURCE, OVERLAY_FRAGMENT_SOURCE)?;
-            let (array, vertices, indices) = (gl.create_vertex_array()?, gl.create_buffer()?, gl.create_buffer()?);
+            let array = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(array));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(indices));
-            let stride = std::mem::size_of::<crate::OverlayVertex>() as i32;
-            for (slot, count, kind, normalized, offset) in [(0, 2, glow::FLOAT, false, 0), (1, 2, glow::FLOAT, false, 8), (2, 4, glow::UNSIGNED_BYTE, true, 16)] {
+            for slot in 0..3 {
                 gl.enable_vertex_attrib_array(slot);
-                gl.vertex_attrib_pointer_f32(slot, count, kind, normalized, stride, offset);
             }
-            panel.overlay = Some((program, array, vertices, indices));
-            (program, array, vertices, indices)
+            panel.overlay = Some((program, array));
+            (program, array)
         }
     };
     for texture in &overlay.textures {
@@ -876,11 +956,12 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
     gl.uniform_2_f32(gl.get_uniform_location(program, "size").as_ref(), space.0 as f32, space.1 as f32);
     gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
     gl.bind_vertex_array(Some(array));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices));
-    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(indices));
     gl.active_texture(glow::TEXTURE0);
     gl.bind_sampler(0, None);
     gl.enable(glow::BLEND);
+    // the game's last draw may have subtracted or taken the least: black
+    // menu text after Digimon's intro
+    gl.blend_equation(glow::FUNC_ADD);
     gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
     gl.enable(glow::SCISSOR_TEST);
     for mesh in &overlay.meshes {
@@ -889,11 +970,20 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
         let [left, top, right, bottom] = [fit.x(left), fit.y(top), fit.x(right), fit.y(bottom)];
         gl.scissor(left, height - bottom, right - left, bottom - top);
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        // through the draws' rings rather than a buffer made each frame, a
+        // new one for Panfrost to map and unmap: the clock cost an RG DS's
+        // GL thread 4%
         let bytes = std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.vertices.as_slice()));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
         let index_bytes = std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.indices.as_slice()));
-        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_bytes, glow::STREAM_DRAW);
-        gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, 0);
+        let (at, index_at) = super::local(|local| Ok::<_, String>((local.inputs.push_aligned(gl, glow::ARRAY_BUFFER, bytes, 4)?, local.indices.push_aligned(gl, glow::ELEMENT_ARRAY_BUFFER, index_bytes, 4)?)))?;
+        let stride = std::mem::size_of::<crate::OverlayVertex>() as i32;
+        for (slot, count, kind, normalized, offset) in [(0, 2, glow::FLOAT, false, 0), (1, 2, glow::FLOAT, false, 8), (2, 4, glow::UNSIGNED_BYTE, true, 16)] {
+            gl.vertex_attrib_pointer_f32(slot, count, kind, normalized, stride, at as i32 + offset);
+        }
+        gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, index_at as i32);
     }
     gl.disable(glow::SCISSOR_TEST);
     gl.disable(glow::BLEND);
@@ -911,7 +1001,7 @@ pub(super) struct Canvas {
     pub(super) height: i32,
 }
 
-/// which way to turn the canvas onto the panel, 0 clockwise, 1 counter
+/// which way to turn the canvas onto the panel, 0 clockwise, 1 counter, 2 a half turn
 /// clockwise, none when the panel is landscape. ZAKURO_PANEL_ROTATE=0 turns
 /// nothing, 90 turns clockwise, 270 counter clockwise, and unset turns
 /// clockwise on a portrait panel.
@@ -926,8 +1016,10 @@ pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
         Some("0") | Some("off") => None,
         Some("90") => Some(0),
         Some("270") => Some(1),
-        // as wlroots turns a panel with its left or right side up
+        Some("180") => Some(2),
+        // as wlroots turns a panel with its left or right side up, or upside down
         _ => match PANEL_ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Some(2),
             2 => Some(1),
             3 => Some(0),
             _ => (height > width).then_some(0),
@@ -1047,13 +1139,26 @@ pub(super) unsafe fn draw_parts(
     layout: (i32, i32),
     parts: Vec<Part>,
 ) -> Result<(), String> {
-            let framebuffer_height = height;
+            let look = *LOOK.lock().unwrap();
+            let wanted = FILTER.lock().unwrap().clone();
+            let filtered = panel.prepare_filter(gl, wanted);
+            gl.bind_vertex_array(panel.empty);
+            // the bigger screen under the smaller where they overlap
+            let mut parts = parts;
+            let size = |part: &Part| match part {
+                Part::Surface { area, .. } | Part::Pixels { area, .. } => area[2] * area[3],
+                _ => -1,
+            };
+            if parts.len() > 1 && size(&parts[1]) > size(&parts[0]) {
+                parts.swap(0, 1);
+            }
             let bottom = parts.iter().find_map(|part| match part {
                 Part::Surface { top: false, area, .. } | Part::Pixels { index: 1, area, .. } => Some(*area),
                 _ => None,
             });
+            let again = |top: bool| look.again[!top as usize].map(|area| fit.area(area));
             for part in parts {
-                let (texture, screen, upright, area, smooth, clip) = match part {
+                let (texture, screen, upright, area, smooth, top) = match part {
                     Part::Cursor { x, y } => {
                         let (x, y) = (fit.x(x), fit.y(y));
                         gl.enable(glow::SCISSOR_TEST);
@@ -1065,33 +1170,53 @@ pub(super) unsafe fn draw_parts(
                         gl.disable(glow::SCISSOR_TEST);
                         continue;
                     }
-                    Part::Surface { texture, screen, area, smooth, top, picture } => {
-                        let (area, clip) = cropped(fit.area(area), top, height);
+                    Part::Surface { texture, screen, area, smooth, top, picture, mid } => {
+                        let whole = fit.area(area);
                         let step = match picture {
-                            Some(version) => panel.between.step((texture, version)),
+                            Some((version, timing)) => panel.between.step((texture, version), timing),
                             None => {
                                 if top {
                                     panel.between.reset();
                                 }
-                                Step::Plain { keep: false }
+                                Step::Plain { keep: None }
                             }
                         };
                         let keep = match step {
-                            Step::Plain { keep } => keep.then_some(0),
-                            Step::Halfway => Some(1),
+                            Step::Plain { keep } => keep,
+                            Step::Blend { keep, .. } => keep.then_some(1),
                         };
                         if let Some(slot) = keep {
                             panel.between.keep(gl, program, texture, screen, slot)?;
                             gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
                         }
-                        if let Step::Halfway = step {
-                            let gl_area = [area[0], height - area[1] - area[3], area[2], area[3]];
-                            panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear))?;
+                        if let (Step::Blend { at, .. }, None) = (step, mid) {
+                            if filtered {
+                                let (copy, [w, h]) = panel.screen_for_filter(gl, top, [screen[0], screen[1]])?;
+                                panel.between.draw(gl, Some(copy), [0, 0, w, -h], None, Some(linear), at)?;
+                                panel.filter_over(gl, top, [Some(whole), again(top)], height, look.solid[!top as usize], smooth, framebuffer)?;
+                            } else {
+                                see_through(gl, look.solid[!top as usize]);
+                                for area in [Some(whole), again(top)].into_iter().flatten() {
+                                    let (area, clip) = cropped(area, top, height);
+                                    let gl_area = [area[0], height - area[1] - area[3], area[2], area[3]];
+                                    panel.between.draw(gl, framebuffer, gl_area, clip, smooth.then_some(linear), at)?;
+                                }
+                                gl.disable(glow::BLEND);
+                            }
+                            gl.bind_vertex_array(panel.empty);
                             gl.use_program(Some(program));
                             continue;
                         }
                         gl.use_program(Some(program));
-                        (texture, screen, 0, area, smooth, clip)
+                        let texture = match (step, mid) {
+                            (Step::Blend { .. }, Some(mid)) => {
+                                static SAID: std::sync::Once = std::sync::Once::new();
+                                SAID.call_once(|| log::info!("a picture between from the geometry went up"));
+                                mid
+                            }
+                            _ => texture,
+                        };
+                        (texture, screen, 0, whole, smooth, top)
                     }
                     Part::Overlay(overlay) if overlay.bottom && bottom.is_some() => {
                         let (left, top, scale) = crate::fitted(bottom.unwrap_or_default());
@@ -1130,26 +1255,56 @@ pub(super) unsafe fn draw_parts(
                         };
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-                        let (area, clip) = cropped(fit.area(area), index == 0, framebuffer_height);
-                        (texture, [width as i32, height as i32, 0, 0], 1, area, smooth, clip)
+                        (texture, [width as i32, height as i32, 0, 0], 1, fit.area(area), smooth, index == 0)
                     }
                 };
-                let y = height - area[1] - area[3];
-                gl.viewport(area[0], y, area[2], area[3]);
-                gl.uniform_4_i32(gl.get_uniform_location(program, "area").as_ref(), area[0], y, area[2], area[3]);
-                gl.uniform_4_i32(gl.get_uniform_location(program, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
-                gl.uniform_1_i32(gl.get_uniform_location(program, "upright").as_ref(), upright);
-                gl.uniform_1_i32(gl.get_uniform_location(program, "smooth_scale").as_ref(), smooth as i32);
-                gl.bind_sampler(0, smooth.then_some(linear));
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                if let Some([x, y, width, height]) = clip {
-                    gl.enable(glow::SCISSOR_TEST);
-                    gl.scissor(x, y, width, height);
+                if filtered {
+                    let (copy, [w, h]) = panel.screen_for_filter(gl, top, [screen[0], screen[1]])?;
+                    let turned = panel.pictures.turned(gl)?;
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(copy));
+                    present_one(gl, turned, texture, [0, 0, w, h], screen, upright, Some(linear));
+                    panel.filter_over(gl, top, [Some(area), again(top)], height, look.solid[!top as usize], smooth, framebuffer)?;
+                    gl.bind_vertex_array(panel.empty);
+                    gl.use_program(Some(program));
+                    continue;
                 }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                gl.disable(glow::SCISSOR_TEST);
+                see_through(gl, look.solid[!top as usize]);
+                for area in [Some(area), again(top)].into_iter().flatten() {
+                    let (area, clip) = cropped(area, top, height);
+                    if let Some([x, y, width, height]) = clip {
+                        gl.enable(glow::SCISSOR_TEST);
+                        gl.scissor(x, y, width, height);
+                    }
+                    present_one(gl, program, texture, [area[0], height - area[1] - area[3], area[2], area[3]], screen, upright, smooth.then_some(linear));
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+                gl.disable(glow::BLEND);
             }
     Ok(())
+}
+
+/// a screen's picture with the present program over an area of what is bound,
+/// its bottom row first.
+unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow::Texture, area: [i32; 4], screen: [i32; 4], upright: i32, linear: Option<glow::Sampler>) {
+    gl.use_program(Some(program));
+    gl.viewport(area[0], area[1], area[2], area[3]);
+    gl.uniform_4_i32(gl.get_uniform_location(program, "area").as_ref(), area[0], area[1], area[2], area[3]);
+    gl.uniform_4_i32(gl.get_uniform_location(program, "screen").as_ref(), screen[0], screen[1], screen[2], screen[3]);
+    gl.uniform_1_i32(gl.get_uniform_location(program, "upright").as_ref(), upright);
+    gl.uniform_1_i32(gl.get_uniform_location(program, "smooth_scale").as_ref(), linear.is_some() as i32);
+    gl.bind_sampler(0, linear);
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+}
+
+/// what is drawn next over what is there, that much of it, all of it at 1.
+pub(super) unsafe fn see_through(gl: &glow::Context, solid: f32) {
+    if solid < 1.0 {
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_color(0.0, 0.0, 0.0, solid);
+        gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
+    }
 }
 
 pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), String> {
@@ -1214,8 +1369,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             // into a canvas the panel's size on its side, which is turned
             // onto the panel at the end
             let (width, height, framebuffer) = match turn {
-                Some(_) => {
-                    let (canvas_width, canvas_height) = (panel_height, panel_width);
+                Some(turn) => {
+                    let (canvas_width, canvas_height) = if turn == 2 { (panel_width, panel_height) } else { (panel_height, panel_width) };
                     let canvas = match panel.canvas {
                         Some(canvas) if (canvas.width, canvas.height) == (canvas_width, canvas_height) => canvas,
                         _ => {
@@ -1283,7 +1438,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             };
             draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts)?;
             if let Output::Offscreen(_) = panel.output {
-                if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT") {
+                // - for the panel without its pictures, timings not slowed by reading them
+                if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT").filter(|path| path != "-") {
                     let mut data = vec![0u8; (width * height * 4) as usize];
                     gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut data)));
                     let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
@@ -1292,8 +1448,19 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     }
                     // a % in the name numbers each picture rather than keeping the last
                     static SHOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let path = path.to_string_lossy().replace('%', &format!("{:05}", SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-                    let _ = std::fs::write(path, ppm);
+                    let shot = SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let from: u32 = std::env::var("ZAKURO_PANEL_SHOT_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0);
+                    let numbered = path.to_string_lossy().contains('%');
+                    let path = path.to_string_lossy().replace('%', &format!("{shot:05}"));
+                    if !numbered || (from..from + 40).contains(&shot) {
+                        let _ = std::fs::write(path, ppm);
+                    }
+                }
+                // held up by the GPU's last picture, as a flip queued behind it would hold a panel
+                thread_local! { static SHOWN: std::cell::Cell<Option<glow::Fence>> = const { std::cell::Cell::new(None) }; }
+                if let Some(old) = SHOWN.replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok()) {
+                    gl.client_wait_sync(old, glow::SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
+                    gl.delete_sync(old);
                 }
                 return Ok(());
             }
@@ -1306,7 +1473,7 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
                 // the canvas on its side, fitted to the panel and centred
-                let (turned_width, turned_height) = (canvas.height as f32, canvas.width as f32);
+                let (turned_width, turned_height) = if turn == 2 { (canvas.width as f32, canvas.height as f32) } else { (canvas.height as f32, canvas.width as f32) };
                 let scale = (panel_width as f32 / turned_width).min(panel_height as f32 / turned_height);
                 let (rect_width, rect_height) = (turned_width * scale, turned_height * scale);
                 let (left, bottom) = ((panel_width as f32 - rect_width) / 2.0, (panel_height as f32 - rect_height) / 2.0);
@@ -1334,6 +1501,83 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
     })
 }
 
+/// what a desktop's keyboard did in the window while the frontend's
+/// software keyboard is up: text, Backspace, Enter, Ctrl+Enter and Escape.
+/// Ctrl+V or Shift+Insert comes as the clipboard's text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Typed {
+    Text(String),
+    Delete,
+    Enter,
+    Confirm,
+    Cancel,
+}
+
+static TYPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PASTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TYPED: std::sync::Mutex<Vec<Typed>> = std::sync::Mutex::new(Vec::new());
+
+/// while on, what the window's keyboard types is kept for typed, else let go.
+pub fn set_typing(on: bool) {
+    if TYPING.swap(on, std::sync::atomic::Ordering::Relaxed) && !on {
+        TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
+/// what was typed since the last call.
+pub fn typed() -> Vec<Typed> {
+    std::mem::take(&mut *TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// whether the screens are in a desktop's window, which has a clipboard.
+pub fn clipboard() -> bool {
+    CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// the clipboard's text, typed once the window next goes up.
+pub fn paste() {
+    PASTING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SDL2's keyboard events, SDL_KEYDOWN to SDL_TEXTEDITING_EXT and those
+/// after, and an event's size.
+const KEYBOARD_EVENTS: (u32, u32) = (0x300, 0x3FF);
+const EVENT: usize = 56;
+
+#[derive(Debug, PartialEq)]
+enum KeyEvent {
+    Typed(Typed),
+    Paste,
+    Other,
+}
+
+/// an SDL2 keyboard event, an SDL_Event's bytes: SDL_TEXTINPUT's text, and
+/// SDL_KEYDOWN's key and modifiers.
+fn key_event(event: &[u8; EVENT]) -> KeyEvent {
+    let word = |at: usize| u32::from_ne_bytes([event[at], event[at + 1], event[at + 2], event[at + 3]]);
+    match word(0) {
+        0x303 => {
+            let text = &event[12..44];
+            let end = text.iter().position(|&byte| byte == 0).unwrap_or(text.len());
+            KeyEvent::Typed(Typed::Text(String::from_utf8_lossy(&text[..end]).into_owned()))
+        }
+        0x300 => {
+            let modifiers = u16::from_ne_bytes([event[24], event[25]]);
+            let (ctrl, shift) = (modifiers & 0x00C0 != 0, modifiers & 0x0003 != 0);
+            match word(20) {
+                8 => KeyEvent::Typed(Typed::Delete),
+                13 | 0x4000_0058 => KeyEvent::Typed(if ctrl { Typed::Confirm } else { Typed::Enter }),
+                27 => KeyEvent::Typed(Typed::Cancel),
+                0x76 if ctrl => KeyEvent::Paste,
+                0x4000_0049 if shift => KeyEvent::Paste,
+                _ => KeyEvent::Other,
+            }
+        }
+        _ => KeyEvent::Other,
+    }
+}
+
 pub(super) struct WaylandWindow {
     _sdl: libloading::Library,
     window: *mut c_void,
@@ -1345,6 +1589,10 @@ pub(super) struct WaylandWindow {
     delete_context: unsafe extern "C" fn(*mut c_void),
     destroy_window: unsafe extern "C" fn(*mut c_void),
     quit_subsystem: unsafe extern "C" fn(u32),
+    peep_events: unsafe extern "C" fn(*mut [u64; EVENT / 8], i32, i32, u32, u32) -> i32,
+    flush_events: unsafe extern "C" fn(u32, u32),
+    get_clipboard_text: unsafe extern "C" fn() -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
 }
 
 impl WaylandWindow {
@@ -1357,6 +1605,58 @@ impl WaylandWindow {
         }
         if width > 0 && height > 0 {
             self.size = (width, height);
+        }
+        self.keyboard();
+    }
+
+    /// the keyboard's events into TYPED while the frontend types, the
+    /// clipboard's text for a paste; let go of otherwise.
+    fn keyboard(&mut self) {
+        let (from, to) = KEYBOARD_EVENTS;
+        if !TYPING.load(std::sync::atomic::Ordering::Relaxed) {
+            PASTING.store(false, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: SDL is up while the window is
+            unsafe { (self.flush_events)(from, to) };
+            return;
+        }
+        let mut typed = Vec::new();
+        let mut events = [[0u64; EVENT / 8]; 16];
+        loop {
+            // SAFETY: room for 16 events, SDL_GETEVENT taking them from the queue
+            let got = unsafe { (self.peep_events)(events.as_mut_ptr(), events.len() as i32, 2, from, to) };
+            for event in &events[..got.max(0) as usize] {
+                let mut bytes = [0u8; EVENT];
+                for (at, word) in event.iter().enumerate() {
+                    bytes[at * 8..at * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+                }
+                match key_event(&bytes) {
+                    KeyEvent::Typed(event) => typed.push(event),
+                    KeyEvent::Paste => typed.extend(self.clipboard_text().map(Typed::Text)),
+                    KeyEvent::Other => {}
+                }
+            }
+            if got < events.len() as i32 {
+                break;
+            }
+        }
+        if PASTING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            typed.extend(self.clipboard_text().map(Typed::Text));
+        }
+        if !typed.is_empty() {
+            TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(typed);
+        }
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        // SAFETY: SDL gives text of its own or null, which SDL_free takes back
+        unsafe {
+            let text = (self.get_clipboard_text)();
+            if text.is_null() {
+                return None;
+            }
+            let copied = CStr::from_ptr(text).to_string_lossy().into_owned();
+            (self.free)(text.cast());
+            Some(copied).filter(|text| !text.is_empty())
         }
     }
 }
@@ -1400,13 +1700,17 @@ pub(super) struct Panel {
     /// linear filtering for the screen drawn smooth.
     pub(super) linear: Option<glow::Sampler>,
     /// the overlay's program, vertex array and buffers, and its textures.
-    pub(super) overlay: Option<(glow::Program, glow::VertexArray, glow::Buffer, glow::Buffer)>,
+    pub(super) overlay: Option<(glow::Program, glow::VertexArray)>,
     pub(super) overlay_textures: HashMap<u64, (glow::Texture, [u32; 2])>,
     pub(super) between: Between,
     /// the landscape canvas a portrait panel's picture is drawn into first.
     pub(super) canvas: Option<Canvas>,
     /// the surface on the second window, the window and its size.
     pub(super) second: Option<(egl::types::EGLSurface, *mut c_void, (i32, i32))>,
+    /// the filter over the screens by its name, none where it doesn't build,
+    /// and the pictures it keeps.
+    pub(super) filter: Option<(String, Option<filter::Filter>)>,
+    pub(super) pictures: filter::Pictures,
 }
 
 thread_local! {
@@ -1433,9 +1737,15 @@ unsafe impl Sync for Egl {}
 /// found it.
 pub(super) static DRAW_RANGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// glFramebufferParameteri, which glow does not wrap either.
+pub(super) static FRAMEBUFFER_PARAMETER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(super) fn remember(name: &str, address: *const c_void) -> *const c_void {
     if name == "glDrawRangeElementsBaseVertex" {
         DRAW_RANGE.store(address as usize, std::sync::atomic::Ordering::Relaxed);
+    }
+    if name == "glFramebufferParameteri" {
+        FRAMEBUFFER_PARAMETER.store(address as usize, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(index) = PIPELINE_NAMES.iter().position(|&wanted| wanted == name) {
         PIPELINE_FNS[index].store(address as usize, std::sync::atomic::Ordering::Relaxed);
@@ -1775,6 +2085,10 @@ impl Egl {
         type SdlDeleteContext = unsafe extern "C" fn(*mut c_void);
         type SdlDestroyWindow = unsafe extern "C" fn(*mut c_void);
         type SdlQuit = unsafe extern "C" fn(u32);
+        type SdlPeepEvents = unsafe extern "C" fn(*mut [u64; EVENT / 8], i32, i32, u32, u32) -> i32;
+        type SdlFlushEvents = unsafe extern "C" fn(u32, u32);
+        type SdlGetClipboardText = unsafe extern "C" fn() -> *mut c_char;
+        type SdlFree = unsafe extern "C" fn(*mut c_void);
 
         macro_rules! sdl_function {
             ($library:expr, $name:literal, $function:ty) => {{
@@ -1799,6 +2113,10 @@ impl Egl {
             let delete_context: SdlDeleteContext = sdl_function!(&sdl, "SDL_GL_DeleteContext", SdlDeleteContext);
             let destroy_window: SdlDestroyWindow = sdl_function!(&sdl, "SDL_DestroyWindow", SdlDestroyWindow);
             let quit_subsystem: SdlQuit = sdl_function!(&sdl, "SDL_QuitSubSystem", SdlQuit);
+            let peep_events: SdlPeepEvents = sdl_function!(&sdl, "SDL_PeepEvents", SdlPeepEvents);
+            let flush_events: SdlFlushEvents = sdl_function!(&sdl, "SDL_FlushEvents", SdlFlushEvents);
+            let get_clipboard_text: SdlGetClipboardText = sdl_function!(&sdl, "SDL_GetClipboardText", SdlGetClipboardText);
+            let free: SdlFree = sdl_function!(&sdl, "SDL_free", SdlFree);
             if init(SDL_INIT_VIDEO) != 0 {
                 return Err(sdl_failure(get_error, "SDL2 video initialization failed"));
             }
@@ -1813,6 +2131,10 @@ impl Egl {
                 delete_context,
                 destroy_window,
                 quit_subsystem,
+                peep_events,
+                flush_events,
+                get_clipboard_text,
+                free,
             };
             let driver = get_video_driver();
             if driver.is_null() || CStr::from_ptr(driver).to_bytes() != b"wayland" {
@@ -1842,6 +2164,19 @@ impl Egl {
             if width > 0 && height > 0 {
                 window.size = (width, height);
                 window.layout_size = (width, height);
+            }
+            // the refresh rate of the display the window is on, the desktop's
+            let (display_index, desktop_mode) = (symbol(&window._sdl, "SDL_GetWindowDisplayIndex"), symbol(&window._sdl, "SDL_GetDesktopDisplayMode"));
+            if !display_index.is_null() && !desktop_mode.is_null() {
+                let display_index = std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void) -> i32>(display_index);
+                let desktop_mode = std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *mut [i32; 6]) -> i32>(desktop_mode);
+                // SDL_DisplayMode: format, w, h, refresh_rate, driverdata
+                let mut mode = [0i32; 6];
+                let index = display_index(window.window);
+                if index >= 0 && desktop_mode(index, &mut mode) == 0 && mode[3] > 0 {
+                    log::info!("the window's display refreshes at {} Hz", mode[3]);
+                    set_refresh_rate(mode[3] as f64);
+                }
             }
 
             let library = open(&["libEGL.so.1", "libEGL.so"]).map_err(|why| format!("could not load libEGL, {why}"))?;
@@ -1881,6 +2216,7 @@ impl Egl {
                 let Ok(c_name) = CString::new(name) else { return std::ptr::null() };
                 remember(name, loaded.GetProcAddress(c_name.as_ptr()) as *const c_void)
             });
+            CLIPBOARD.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok((
                 Egl { libraries: (library, gles), egl: loaded, display, config, context, surface: std::sync::atomic::AtomicPtr::new(surface as *mut c_void) },
                 gl,
@@ -2035,5 +2371,36 @@ mod tests {
         assert_eq!(wayland(None, false), Wayland::Never);
         assert_eq!(wayland(Some(OsStr::new("1")), false), Wayland::First);
         assert_eq!(wayland(Some(OsStr::new("0")), true), Wayland::Never);
+    }
+
+    /// SDL2's keyboard events as typed: text, Backspace, Enter, Ctrl+Enter,
+    /// Escape, and Ctrl+V and Shift+Insert for the clipboard.
+    #[test]
+    fn sdl_keys_come_as_typed() {
+        let text = |text: &str| {
+            let mut event = [0u8; EVENT];
+            event[..4].copy_from_slice(&0x303u32.to_ne_bytes());
+            event[12..12 + text.len()].copy_from_slice(text.as_bytes());
+            key_event(&event)
+        };
+        let key = |sym: u32, modifiers: u16| {
+            let mut event = [0u8; EVENT];
+            event[..4].copy_from_slice(&0x300u32.to_ne_bytes());
+            event[20..24].copy_from_slice(&sym.to_ne_bytes());
+            event[24..26].copy_from_slice(&modifiers.to_ne_bytes());
+            key_event(&event)
+        };
+        assert_eq!(text("é"), KeyEvent::Typed(Typed::Text("é".into())));
+        assert_eq!(text(&"a".repeat(32)), KeyEvent::Typed(Typed::Text("a".repeat(32))));
+        assert_eq!(key(8, 0), KeyEvent::Typed(Typed::Delete));
+        assert_eq!(key(13, 0), KeyEvent::Typed(Typed::Enter));
+        assert_eq!(key(0x4000_0058, 0x0040), KeyEvent::Typed(Typed::Confirm));
+        assert_eq!(key(27, 0), KeyEvent::Typed(Typed::Cancel));
+        assert_eq!(key(0x76, 0x0080), KeyEvent::Paste);
+        assert_eq!(key(0x76, 0), KeyEvent::Other);
+        assert_eq!(key(0x4000_0049, 0x0001), KeyEvent::Paste);
+        let mut up = [0u8; EVENT];
+        up[..4].copy_from_slice(&0x301u32.to_ne_bytes());
+        assert_eq!(key_event(&up), KeyEvent::Other);
     }
 }

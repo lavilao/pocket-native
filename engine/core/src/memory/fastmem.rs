@@ -8,7 +8,7 @@
 //! into it, which the guest never notices, everything it may touch lying
 //! below 0x40000000.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// the view's span, and a page over it, since an access at the very top may
 /// run past the end: the guest's 4 GiB on a 64-bit host, and on a 32-bit one
@@ -27,7 +27,9 @@ pub static FAULTS: AtomicUsize = AtomicUsize::new(0);
 /// the guest address of the last page filled, for the stats line: whether
 /// the console's own page table has a mapping there tells a missing fastmem
 /// mapping from a guest read of memory it unmapped.
-pub static LAST_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static LAST_FAULT: AtomicU32 = AtomicU32::new(0);
+/// the first of those pages, at the guest's address.
+pub static FAULTED: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
 /// the fault handler there was before ours, for faults that are not ours.
 static mut PREVIOUS: Option<libc::sigaction> = None;
@@ -234,7 +236,9 @@ extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, context:
                     -1,
                     0,
                 );
-                FAULTS.fetch_add(1, Ordering::Relaxed);
+                if let Some(slot) = FAULTED.get(FAULTS.fetch_add(1, Ordering::Relaxed)) {
+                    slot.store((page - base) as u32, Ordering::Relaxed);
+                }
                 return;
             }
         }

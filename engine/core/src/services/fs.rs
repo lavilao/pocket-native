@@ -1,8 +1,10 @@
 //! fs:USER, the filesystem service, plus the file and directory sessions it
 //! hands out.
 
+use serde::{Deserialize, Serialize};
+
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -23,6 +25,10 @@ pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
 /// "Title access", reaches an NCCH by program ID rather than the implicit self
 /// that ARCHIVE_SELF_NCCH gives.
 pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
+/// another title's save data, by media type and program id, or by media type
+/// and unique id.
+pub const ARCHIVE_OTHER_SAVEDATA: u32 = 0x5678_90B2;
+pub const ARCHIVE_OTHER_SAVEDATA_PERMITTED: u32 = 0x5678_90B4;
 
 /// media the NCCH archive's path can select.
 const MEDIA_NAND: u8 = 0;
@@ -42,7 +48,7 @@ const SYSTEM_FILE_TLS_ROOT_CERTIFICATES: u32 = 0x0001_0602;
 const SYSTEM_FILE_SHARED_FONT: u32 = 0x0001_4002;
 
 /// which title an NCCH-archive path points at.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct NcchArchivePath {
     pub low_program_id: u32,
     pub high_program_id: u32,
@@ -101,33 +107,40 @@ const OPEN_CREATE: u32 = 1 << 2;
 const DIRECTORY_ENTRY_SIZE: u32 = 0x228;
 
 /// an open file, and where its bytes come from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileBacking {
-    /// a window into a ROM image, the title's own or one of its DLC's.
-    RomImage { image: std::sync::Arc<zakuro_fs::RomImage>, offset: u64, size: u64 },
+    /// a window into the loaded ROM image.
+    RomImage { offset: u64, size: u64 },
+    /// a window into the game's update beside it.
+    UpdateImage { offset: u64, size: u64 },
+    /// a window into one of the game's DLC images, a content's RomFS.
+    Dlc { title_id: u64, offset: u64, size: u64 },
     /// a file in one of the writable archives, kept on the host.
     Host(PathBuf),
     /// read-only bytes generated in memory.
     Memory(Vec<u8>),
+    /// the game's RomFS with the mods over it.
+    Mods { size: u64 },
 }
 
 impl FileBacking {
     pub fn size(&self) -> u64 {
         match self {
-            FileBacking::RomImage { size, .. } => *size,
+            FileBacking::RomImage { size, .. } | FileBacking::UpdateImage { size, .. } | FileBacking::Dlc { size, .. } => *size,
             FileBacking::Host(path) => host_archive::size_of(path),
             FileBacking::Memory(data) => data.len() as u64,
+            FileBacking::Mods { size } => *size,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenFile {
     pub path: String,
     pub backing: FileBacking,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenArchive {
     pub id: u32,
     /// for [ARCHIVE_NCCH], which title the archive was opened on, a file
@@ -139,14 +152,16 @@ pub struct OpenArchive {
 
 /// an open directory, its listing, taken when it was opened, and how much
 /// of it has been read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDirectory {
     entries: Vec<DirectoryEntry>,
     cursor: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct FsState {
     /// where the writable archives live on the host.
+    #[serde(skip)]
     pub user_dir: PathBuf,
     pub archives: HashMap<u64, OpenArchive>,
     pub next_archive: u64,
@@ -158,6 +173,9 @@ pub struct FsState {
     /// the tick each medium, the game's and the SD card, is busy until. a
     /// medium reads one request after another.
     pub busy_until: [u64; 2],
+    /// the game's RomFS with the mods over it, when there are mods.
+    #[serde(skip)]
+    pub mods: Option<std::sync::Arc<zakuro_fs::overlay::Overlay>>,
 }
 
 impl Default for FsState {
@@ -171,6 +189,7 @@ impl Default for FsState {
             directories: HashMap::new(),
             next_directory: 0,
             busy_until: [0; 2],
+            mods: None,
             priority: 0,
         }
     }
@@ -252,6 +271,10 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
             Some(HostArchive::system_save_data(base, id))
         }
         ARCHIVE_SDMC => Some(HostArchive::sdmc(base)),
+        ARCHIVE_OTHER_SAVEDATA => Some(HostArchive::save_data(base, word(4) as u64 | ((word(8) as u64) << 32))),
+        ARCHIVE_OTHER_SAVEDATA_PERMITTED => {
+            Some(HostArchive::save_data(base, 0x0004_0000_0000_0000 | (word(4) as u64) << 8))
+        }
         _ => None,
     }
 }
@@ -269,7 +292,7 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS {
         if !archive.exists() {
-            make_play_coins(&archive)?;
+            make_play_coins(&archive, system.config.play_coins)?;
         }
         make_mii_database(&archive, &system.config.user_name)?;
     }
@@ -287,28 +310,64 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
 const PLAY_COINS: u32 = 0xF000_000B;
 
 /// the Mii database with the console's Mii, when there is none: Mario Kart 7
-/// stops at "There are currently no Mii characters" without one.
+/// stops at "There are currently no Mii characters" without one. one with no
+/// Mii in any of its hundred places is the title's own, from versions that
+/// had none to give it.
 fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode> {
     let file = archive.resolve("CFL_DB.dat")?;
-    if file.exists() {
+    let empty = match std::fs::read(&file) {
+        Ok(db) => db.get(8..8 + 100 * 0x5C).is_some_and(|miis| miis.iter().all(|&byte| byte == 0)),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty {
         return Ok(());
     }
     std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
+/// the play coins a console that never walked anywhere has.
+pub const FIRST_PLAY_COINS: u16 = 42;
+const PLAY_COINS_MAGIC: u32 = 0x4F00;
+
 /// makes the play coins' extra data the way a console that never walked
-/// anywhere has it, a magic, 42 coins, no steps and the date they were
+/// anywhere has it, a magic, the coins, no steps and the date they were
 /// last counted.
-fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
+fn make_play_coins(archive: &HostArchive, count: u16) -> Result<(), ResultCode> {
     archive.format(FormatInfo::default())?;
     let mut coins = Vec::with_capacity(20);
-    coins.extend_from_slice(&0x4F00u32.to_le_bytes());
-    coins.extend_from_slice(&42u16.to_le_bytes());
+    coins.extend_from_slice(&PLAY_COINS_MAGIC.to_le_bytes());
+    coins.extend_from_slice(&count.to_le_bytes());
     coins.extend_from_slice(&[0; 10]);
     coins.extend_from_slice(&2014u16.to_le_bytes());
     coins.extend_from_slice(&[12, 29]);
     let file = archive.resolve("gamecoin.dat")?;
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
+}
+
+/// gamecoin.dat in the shared extra data under a data directory.
+fn play_coins_file(data_dir: &Path) -> PathBuf {
+    HostArchive::ext_data(&data_dir.join("user"), PLAY_COINS as u64, true).resolve("gamecoin.dat").unwrap_or_default()
+}
+
+/// the play coins under a data directory, none before a title made them.
+pub fn play_coins(data_dir: &Path) -> Option<u16> {
+    let file = std::fs::read(play_coins_file(data_dir)).ok()?;
+    let head = file.get(..6)?;
+    (head[..4] == PLAY_COINS_MAGIC.to_le_bytes()).then(|| u16::from_le_bytes([head[4], head[5]]))
+}
+
+/// changes the play coins a title made under a data directory, the steps
+/// and date as they were.
+pub fn set_play_coins(data_dir: &Path, count: u16) {
+    let path = play_coins_file(data_dir);
+    let Ok(mut file) = std::fs::read(&path) else { return };
+    if file.len() < 6 || file[..4] != PLAY_COINS_MAGIC.to_le_bytes() || file[4..6] == count.to_le_bytes() {
+        return;
+    }
+    file[4..6].copy_from_slice(&count.to_le_bytes());
+    if let Err(error) = std::fs::write(&path, file) {
+        log::warn!("fs: could not write {}, {error}", path.display());
+    }
 }
 
 /// the writable archive an archive handle refers to.
@@ -797,19 +856,22 @@ fn file_command(
             let size = buffer.get(&mut system.memory, 3);
             let source = buffer.get(&mut system.memory, 6);
 
-            let written = match backing {
+            let (result, written) = match backing {
                 Some(FileBacking::Host(path)) => {
                     let mut data = vec![0u8; size as usize];
                     system.memory.read_bytes(source, &mut data);
-                    host_archive::write_at(&path, offset, &data) as u32
+                    match host_archive::write_at(&path, offset, &data) {
+                        Ok(()) => (0, size),
+                        Err(code) => (code.0, 0),
+                    }
                 }
                 // anything else is read-only, the ROM image and the
                 // generated system archives have nowhere to put writes.
-                _ => 0,
+                _ => (0, 0),
             };
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result);
             buffer.set(&mut system.memory, 2, written);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xA);
             buffer.set(&mut system.memory, 4, source);
@@ -990,15 +1052,15 @@ fn open_file(
             let archive_path = archive_path.unwrap_or_default();
             match archive_path.media_type {
                 MEDIA_NAND => open_system_archive(system, archive_path),
-                MEDIA_GAMECARD => {
-                    let kind = system.memory.read32(path_ptr + 8);
-                    open_ncch_kind(system, kind)
-                }
                 MEDIA_SDMC => {
                     let content_index = system.memory.read32(path_ptr + 4) as u16;
                     let kind = system.memory.read32(path_ptr + 8);
                     let title_id = (archive_path.high_program_id as u64) << 32 | archive_path.low_program_id as u64;
                     open_sd_title(system, title_id, content_index, kind)
+                }
+                MEDIA_GAMECARD => {
+                    let kind = system.memory.read32(path_ptr + 8);
+                    open_ncch_kind(system, kind)
                 }
                 other => {
                     log::warn!(
@@ -1067,34 +1129,32 @@ fn system_archive_data(path: NcchArchivePath, data_dir: Option<&std::path::Path>
 fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
     let title = system.title.as_ref()?;
     match kind {
-        // the RomFS the game asked for: its own, or its update's, which is
-        // its own while no update is installed
+        SELF_NCCH_UPDATE_ROMFS if title.update_romfs().is_some() => {
+            let (offset, size) = title.update_romfs()?;
+            log::debug!("fs: opened the update's RomFS, {} MiB", size >> 20);
+            Some(system.services.fs.add_file(OpenFile {
+                path: "romfs:/".into(),
+                backing: FileBacking::UpdateImage { offset, size },
+            }))
+        }
         SELF_NCCH_ROMFS | SELF_NCCH_UPDATE_ROMFS => {
-            let update = title.update().filter(|_| kind == SELF_NCCH_UPDATE_ROMFS);
-            let (path, image, base, size) = match update {
-                Some(update) => {
-                    let title = &update.title;
-                    let romfs = title.romfs.as_ref()?;
-                    // from level 3 to the end of the RomFS
-                    let end = title.ncch_offset() + title.ncch.romfs_offset + title.ncch.romfs_size;
-                    ("patch:/", title.shared_image(), romfs.base, end.saturating_sub(romfs.base))
-                }
-                None => {
-                    let romfs = title.romfs.as_ref()?;
-                    ("romfs:/", title.shared_image(), romfs.base, title.ncch.romfs_size.saturating_sub(0x1000))
-                }
+            let romfs = title.romfs.as_ref()?;
+            let size = title.ncch.romfs_size.saturating_sub(0x1000);
+            let backing = match &system.services.fs.mods {
+                Some(mods) => FileBacking::Mods { size: mods.size() },
+                None => FileBacking::RomImage {
+                    offset: romfs.base,
+                    size,
+                },
             };
             log::debug!(
-                "fs: opened {path} at file offset 0x{base:X}, {} MiB",
+                "fs: opened SelfNCCH RomFS at file offset 0x{:X}, {} MiB",
+                romfs.base,
                 size / (1024 * 1024)
             );
             Some(system.services.fs.add_file(OpenFile {
-                path: path.into(),
-                backing: FileBacking::RomImage {
-                    image,
-                    offset: base,
-                    size,
-                },
+                path: "romfs:/".into(),
+                backing,
             }))
         }
         SELF_NCCH_CODE | SELF_NCCH_EXEFS => {
@@ -1131,11 +1191,10 @@ fn open_sd_title(system: &mut System, title_id: u64, content_index: u16, kind: u
         log::warn!("fs: DLC {title_id:016X} has no content {content_index}");
         return None;
     };
-    let image = dlc.image();
     log::debug!("fs: opened DLC {title_id:016X} content {content_index}, {} KiB", size / 1024);
     Some(system.services.fs.add_file(OpenFile {
         path: format!("dlc:/{content_index}"),
-        backing: FileBacking::RomImage { image, offset, size },
+        backing: FileBacking::Dlc { title_id, offset, size },
     }))
 }
 
@@ -1169,6 +1228,18 @@ fn read_delay(length: u32) -> u64 {
     (u64::from(length) * 94 + 582_778).max(663_124)
 }
 
+/// keeps the order the game first reads each block of the ROM in.
+fn note_rom_blocks(start: usize, count: usize) {
+    let mut blocks = ROM_BLOCKS.lock().unwrap();
+    let (seen, order) = &mut *blocks;
+    let seen = seen.get_or_insert_with(HashSet::new);
+    for block in start / ROM_BLOCK..=(start + count.max(1) - 1) / ROM_BLOCK {
+        if seen.insert(block as u32) {
+            order.push(block as u32);
+        }
+    }
+}
+
 fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> u32 {
     let Some(file) = system.services.fs.files.get(&file_id).cloned() else {
         return 0;
@@ -1176,28 +1247,19 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
 
     match file.backing {
         FileBacking::RomImage {
-            image,
             offset: base,
             size: total,
         } => {
+            let Some(image) = system.title.as_ref().map(|title| title.image()) else {
+                return 0;
+            };
+            let start = base + offset;
+            let count = (size as u64).min(total - offset) as usize;
             if offset >= total {
                 return 0;
             }
-            let count = (size as u64).min(total - offset) as usize;
-            let start = base + offset;
-            // the blocks a frontend reads ahead are the game's own, whose
-            // offsets it knows; a DLC's image is another file
-            if system.title.as_ref().is_some_and(|title| title.is_image(&image)) {
-                let mut blocks = ROM_BLOCKS.lock().unwrap();
-                let (seen, order) = &mut *blocks;
-                let seen = seen.get_or_insert_with(HashSet::new);
-                let block = ROM_BLOCK as u64;
-                for index in start / block..=(start + count.max(1) as u64 - 1) / block {
-                    if seen.insert(index as u32) {
-                        order.push(index as u32);
-                    }
-                }
-            }
+            // the blocks a frontend reads ahead are the game's own
+            note_rom_blocks(start as usize, count);
             let started = std::time::Instant::now();
             let Ok(data) = image.read_at(start, count) else {
                 log::warn!("fs: read past the end of the ROM image");
@@ -1206,6 +1268,55 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
             ROM_READS[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             ROM_READS[1].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
             system.memory.write_bytes(dest, &data);
+            count as u32
+        }
+        FileBacking::UpdateImage {
+            offset: base,
+            size: total,
+        } => {
+            if offset >= total {
+                return 0;
+            }
+            let count = (size as u64).min(total - offset) as usize;
+            let Some(image) = system.title.as_ref().and_then(|title| title.update_image()) else {
+                return 0;
+            };
+            let Ok(data) = image.read_at(base + offset, count) else {
+                log::warn!("fs: read past the end of the ROM image");
+                return 0;
+            };
+            system.memory.write_bytes(dest, &data);
+            count as u32
+        }
+        FileBacking::Dlc { title_id, offset: base, size: total } => {
+            if offset >= total {
+                return 0;
+            }
+            let count = (size as u64).min(total - offset) as usize;
+            let Some(image) = system.dlc.iter().find(|dlc| dlc.title_id == title_id).map(|dlc| dlc.image()) else {
+                return 0;
+            };
+            let Ok(data) = image.read_at(base + offset, count) else {
+                log::warn!("fs: read past the end of the ROM image");
+                return 0;
+            };
+            system.memory.write_bytes(dest, &data);
+            count as u32
+        }
+        FileBacking::Mods { .. } => {
+            let (Some(mods), Some(title)) = (system.services.fs.mods.clone(), system.title.as_ref()) else {
+                return 0;
+            };
+            let image = title.image();
+            let mut data = vec![0u8; size as usize];
+            let count = mods.read(offset, &mut data, &mut |at, out| match image.read_at(at, out.len()) {
+                Ok(slice) => {
+                    note_rom_blocks(at as usize, out.len());
+                    out.copy_from_slice(&slice);
+                }
+                Err(_) => log::warn!("fs: read past the end of the ROM image"),
+            });
+            system.memory.write_bytes(dest, &data[..count]);
             count as u32
         }
         FileBacking::Host(path) => {
@@ -1301,6 +1412,67 @@ mod tests {
         assert_eq!(call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]), 0);
         assert!(!archive.exists());
         assert!(system.services.unimplemented.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fantasy Life reads another title's save by its unique id: not
+    /// formatted while that title never saved, there once it did.
+    #[test]
+    fn another_titles_save_opens_by_unique_id() {
+        use zakuro_cpu::Bus;
+        let (mut system, buffer) = system_with_thread();
+        let dir = std::env::temp_dir().join(format!("pn-othersave-{}", std::process::id()));
+        system.services.fs.user_dir = dir.clone();
+        let path = system.kernel.thread(system.kernel.current_thread.unwrap()).tls + 0x400;
+        system.memory.write32(path, 1);
+        system.memory.write32(path + 4, 0x1132);
+        let open = |system: &mut System| {
+            let words = [Header::new(0x080C, 3, 2).0, ARCHIVE_OTHER_SAVEDATA_PERMITTED, PATH_BINARY, 8, 8 << 14 | 2, path];
+            for (index, word) in (0..).zip(words) {
+                buffer.set(&mut system.memory, index, word);
+            }
+            handle_request(system, Target::service("fs:USER".into(), 0));
+            buffer.get(&mut system.memory, 1)
+        };
+        assert_eq!(open(&mut system), errors::FS_NOT_FORMATTED.0);
+        HostArchive::save_data(&dir, 0x0004_0000_0011_3200).format(FormatInfo::default()).unwrap();
+        assert_eq!(open(&mut system), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// the play coins are made with the count given, and changing them
+    /// keeps the rest of the file.
+    #[test]
+    fn a_mii_database_with_no_mii_gets_one_and_any_other_stays() {
+        let dir = std::env::temp_dir().join(format!("zakuro-mii-database-{}", std::process::id()));
+        let archive = HostArchive::ext_data(&dir, PLAY_COINS as u64, true);
+        archive.format(FormatInfo::default()).unwrap();
+        let file = archive.resolve("CFL_DB.dat").unwrap();
+        let made = super::super::mii_selector::database("Player");
+        let mut db = made.clone();
+        db[8..8 + 0x5C].fill(0);
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == made);
+        // the user's own, a Mii in a later place
+        db[8 + 0x5C * 3] = 3;
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn play_coins_change_keeping_the_rest() {
+        let dir = std::env::temp_dir().join(format!("pn-play-coins-{}", std::process::id()));
+        assert_eq!(play_coins(&dir), None);
+        make_play_coins(&HostArchive::ext_data(&dir.join("user"), PLAY_COINS as u64, true), 120).unwrap();
+        assert_eq!(play_coins(&dir), Some(120));
+        let made = std::fs::read(play_coins_file(&dir)).unwrap();
+        set_play_coins(&dir, 300);
+        let changed = std::fs::read(play_coins_file(&dir)).unwrap();
+        assert_eq!((play_coins(&dir), changed.len()), (Some(300), 20));
+        assert_eq!((&made[..4], &made[6..]), (&changed[..4], &changed[6..]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

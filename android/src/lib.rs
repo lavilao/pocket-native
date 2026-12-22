@@ -3,9 +3,10 @@
 //! whose key and motion events become the pad's buttons, sticks and touch.
 //! Quitting ends the process, which leaves the launcher showing again.
 //!
-//! The launcher names the game's folder in the intent's "game" extra: its
-//! game.3ds, sysdata/ and data/ (saves, the log), in the app's folder on
-//! shared storage. The game's code is code/<title id>.so in the app's own
+//! The launcher names the game's build folder in the intent's "game" extra,
+//! its sysdata/ and vertex/, and the folder on shared storage it is in, laid
+//! out as recompiler/abi/src/folders.rs says, in "root": the ROM in roms/, the
+//! saves and the log in saves/<title id>/. The game's code is code/<title id>.so in the app's own
 //! storage, the one place Android loads code from, and the profiles,
 //! settings and the shader cache are beside it.
 //!
@@ -18,16 +19,20 @@
 #![cfg(target_os = "android")]
 
 mod builder;
+mod keys;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
-use jni::objects::{JClass, JObject, JValue};
+use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
+use recomp3ds::abi::folders::Folders;
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
 use pocket_native::input::{self, Pad, A, B, DOWN, FN, L1, L2, L3, LEFT, R1, R2, R3, RIGHT, SELECT, START, UP, X, Y};
@@ -44,21 +49,24 @@ fn android_main(app: AndroidApp) {
     // game thread fragment the 32-bit address space: on a 32-bit host this
     // is the hardest mapping to place and the difference between fastmem
     // working and the game running interpreted
-    #[cfg(target_os = "android")]
     zakuro_core::reserve_early();
     let own = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp/pocket-native"));
-    let folder = match game_extra(&app) {
-        Ok(Some(folder)) => PathBuf::from(folder),
+    let (folder, root) = match (extra(&app, "game"), extra(&app, "root")) {
+        (Ok(Some(folder)), Ok(Some(root))) => (PathBuf::from(folder), Folders::new(root)),
         // started without a game, from a shortcut to this activity
         _ => std::process::exit(2),
     };
-    let data = folder.join("data");
+    let id = folder.file_name().map(|id| id.to_string_lossy().into_owned()).unwrap_or_default();
+    let data = root.saves(&id);
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::create_dir_all(own.join("config"));
-    set_up(&own, &folder, &data);
-    std::panic::set_hook(Box::new(|info| {
+    let _ = KEYBOARD.set(keys::read(&own.join("config").join("keyboard.txt")));
+    set_up(&own, &folder, &root, &data);
+    unpack_drivers(&app, &own);
+    let panicked = data.join("panic.txt");
+    std::panic::set_hook(Box::new(move |info| {
         log::error!("{info}");
-        let _ = std::fs::write("data/panic.txt", info.to_string());
+        let _ = std::fs::write(&panicked, info.to_string());
     }));
 
     // the screens can only go up once the activity has its window
@@ -78,6 +86,11 @@ fn android_main(app: AndroidApp) {
     let stacked = window_height * 2 == window_width * 3;
     zakuro_gpu::set_stacked(stacked);
     zakuro_gpu::set_window(window.ptr().as_ptr().cast());
+    let refresh = display_refresh(&app);
+    if refresh > 0.0 {
+        log::info!("the display refreshes up to {refresh:.0} Hz");
+        zakuro_gpu::set_refresh_rate(refresh as f64);
+    }
     for axis in [Axis::Z, Axis::Rz, Axis::Rx, Axis::Ry, Axis::HatX, Axis::HatY, Axis::Ltrigger, Axis::Rtrigger, Axis::Gas, Axis::Brake] {
         app.enable_motion_axis(axis);
     }
@@ -95,15 +108,26 @@ fn android_main(app: AndroidApp) {
     ACTIVITY.store(app.activity_as_ptr(), Ordering::Relaxed);
     VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
+    let _ = pocket_native::CLIPBOARD.set(clipboard);
+    let _ = pocket_native::WIRELESS.set(wireless);
+    match register_picker(&app) {
+        Ok(()) => {
+            let _ = pocket_native::PICK_DRIVER.set(pick_driver);
+        }
+        Err(error) => log::warn!("no driver picker, {error}"),
+    }
     {
         let pad = pad.clone();
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
     }
-    let rom = folder.join("game.3ds").to_string_lossy().into_owned();
+    // Download Play's folder has no game of its own, the frontend takes the folder
+    let rom = Some(root.rom(&id)).filter(|rom| rom.is_file()).unwrap_or_else(|| folder.clone()).to_string_lossy().into_owned();
     let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
 
     let mut window = Some(window);
     let mut last_size = None;
+    // the frame rate the window was asked for, the game's wish
+    let mut asked = (0.0, std::ptr::null_mut());
     loop {
         app.poll_events(Some(Duration::from_millis(8)), |event| match event {
             // the app away holds the game still, back it goes on
@@ -125,6 +149,19 @@ fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Destroy) => input::QUIT.store(true, Ordering::Relaxed),
             _ => {}
         });
+        // the refresh rate the game wants, interpolating above 60, asked
+        // of the window, again of a new one
+        let wanted = (zakuro_gpu::asked_frame_rate(), window.as_ref().map_or(std::ptr::null_mut(), |window| window.ptr().as_ptr()));
+        if wanted != asked && !wanted.1.is_null() {
+            if wanted.0 > 0.0 || asked.0 > 0.0 {
+                // SAFETY: the activity's window, which it keeps while it is
+                // ours; 0 is the default compatibility
+                let result = unsafe { ANativeWindow_setFrameRate(wanted.1, wanted.0 as f32, 0) };
+                log::info!("asked the display for {} fps, {result}", wanted.0);
+                refresh_at(wanted.0 as f32);
+            }
+            asked = wanted;
+        }
         // the window's size now, which turns with the phone
         let size = window.as_ref().map(|window| (window.width(), window.height()));
         // which way the device is turned, for the motion sensors' axes
@@ -144,11 +181,12 @@ fn android_main(app: AndroidApp) {
     }
 }
 
-/// the frontend's places and switches, as run.sh gives them on ArkOS.
-fn set_up(own: &Path, folder: &Path, data: &Path) {
+/// the frontend's places and switches, as engine/run gives them on ArkOS.
+fn set_up(own: &Path, folder: &Path, root: &Folders, data: &Path) {
     let _ = std::env::set_current_dir(folder);
     std::env::set_var("POCKET_NATIVE_LOG", data.join("log.txt"));
     std::env::set_var("ZAKURO_FAST", "1");
+    std::env::set_var("ZAKURO_ROOT", root.root());
     std::env::set_var("ZAKURO_DATA", data);
     if let Some(id) = folder.file_name() {
         let code = own.join("code").join(id).with_extension("so");
@@ -191,7 +229,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     if let Some(id) = folder.file_name() {
         // what a game wrote beside its code before, copied over once
         let before = own.join("code").join(id).with_extension("hints");
-        if !hints.exists() && std::fs::copy(&before, &hints).is_ok() {
+        if !hints.exists() && std::fs::read(&before).and_then(|bytes| std::fs::write(&hints, bytes)).is_ok() {
             let _ = std::fs::remove_file(&before);
         }
     }
@@ -226,6 +264,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     std::env::set_var("ZAKURO_VERTEX_LIST", folder.join("vertex").join("vertex.txt"));
     std::env::set_var("POCKET_NATIVE_TITLES", own.join("titles"));
     std::env::set_var("POCKET_NATIVE_CONFIG", own.join("config"));
+    std::env::set_var("POCKET_NATIVE_DRIVERS", own.join("drivers"));
     let drops = data.join("drops.txt");
     if let Ok(rules) = std::fs::read_to_string(drops) {
         std::env::set_var("ZAKURO_DROP_DRAWS", rules.trim());
@@ -238,6 +277,9 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     // compiled every shader again, the driver's compiler busy for minutes
     // and new effects late to show up
     std::env::set_var("XDG_CACHE_HOME", own.join("cache"));
+    // Mesa keeps no cache on Android unless told, so Turnip compiled every
+    // pipeline again each run: Zelda's file select ran at 78% on a Thor
+    std::env::set_var("MESA_SHADER_CACHE_DISABLE", "false");
     // data/launcher-env.txt, KEY=VALUE a line, is the game's switches as the
     // game list chose them, the fragment probes and the like. the hand
     // written data/env.txt comes after it and wins where both name one
@@ -250,7 +292,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
             }
         }
     }
-    // data/env.txt, NAME=value a line, sets the switches a shell would, for
+    // env.txt in the saves, NAME=value a line, sets the switches a shell would, for
     // trying one without a new build: ZAKURO_HOST_PROFILE=1800,600 and the like
     let env = data.join("env.txt");
     let read = std::fs::read_to_string(&env);
@@ -258,7 +300,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
         // one adb wrote as root with no read for others, which the app may
         // not open: the log says so rather than nothing
         if env.exists() {
-            std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from data/env.txt: none, it could not be read ({error}); adb shell chmod 666 it"));
+            std::env::set_var("POCKET_NATIVE_NOTE", format!("switches from saves/{}/env.txt: none, it could not be read ({error}); adb shell chmod 666 it", id(data)));
         }
     }
     if let Ok(text) = read {
@@ -269,7 +311,7 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
                 taken.push(format!("{}={}", name.trim(), value.trim()));
             }
         }
-        let mut note = format!("switches from data/env.txt: {}", taken.join(", "));
+        let mut note = format!("switches from saves/{}/env.txt: {}", id(data), taken.join(", "));
         if !from_launcher.is_empty() {
             note.push_str(&format!("; the game list's: {}", from_launcher.join(", ")));
         }
@@ -279,15 +321,84 @@ fn set_up(own: &Path, folder: &Path, data: &Path) {
     }
 }
 
+/// the title id of a game's saves folder.
+fn id(data: &Path) -> String {
+    data.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// the Turnip the app carries, and libadrenotools' hooks, out of the APK
+/// into the app's own storage, where a driver loads from, the first time a
+/// game may draw with a driver of its own: by default on a Qualcomm GPU, as
+/// its kernel driver shows before GL names it.
+fn unpack_drivers(app: &AndroidApp, own: &Path) {
+    let (Some(folder), drivers) = pocket_native::vulkan_driver(Path::new("/dev/kgsl-3d0").exists()) else { return };
+    let hooks = own.join("adrenotools");
+    let mut notes = Vec::new();
+    match unpack(app, "adrenotools", &["libhook_impl.so", "libmain_hook.so"], &hooks) {
+        Ok(()) => std::env::set_var("ZAKURO_ADRENOTOOLS_HOOKS", hooks),
+        Err(error) => notes.push(format!("libadrenotools' hooks did not unpack, {error}")),
+    }
+    if folder == drivers.join("turnip") {
+        if let Err(error) = unpack(app, "drivers/turnip", &["meta.json", "libvulkan_freedreno.so"], &folder) {
+            notes.push(format!("the Turnip in the app did not unpack, {error}"));
+        }
+    }
+    if !notes.is_empty() {
+        let before = std::env::var("POCKET_NATIVE_NOTE").map(|note| note + "; ").unwrap_or_default();
+        std::env::set_var("POCKET_NATIVE_NOTE", before + &notes.join("; "));
+    }
+}
+
+/// the assets in the APK's folder into the folder, unless it has them
+/// already: a new folder beside it, put in its place once whole.
+fn unpack(app: &AndroidApp, dir: &str, names: &[&str], to: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let assets = app.asset_manager();
+    let open = |name: &str| std::ffi::CString::new(format!("{dir}/{name}")).ok().and_then(|path| assets.open(&path)).ok_or_else(|| format!("no {dir}/{name} in the app"));
+    // the small ones byte for byte, the driver by its size
+    let same = names.iter().all(|name| {
+        let Ok(mut asset) = open(name) else { return false };
+        let (length, mut bytes) = (asset.length(), Vec::new());
+        std::fs::metadata(to.join(name)).is_ok_and(|file| file.len() == length as u64)
+            && (length > 1 << 20 || (asset.read_to_end(&mut bytes).is_ok() && std::fs::read(to.join(name)).is_ok_and(|file| file == bytes)))
+    });
+    if same {
+        return Ok(());
+    }
+    let part = to.with_file_name(format!(".{}.part", to.file_name().and_then(|name| name.to_str()).unwrap_or("unpacking")));
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&part).map_err(|error| error.to_string())?;
+    for name in names {
+        let mut asset = open(name)?;
+        let mut file = std::fs::File::create(part.join(name)).map_err(|error| error.to_string())?;
+        std::io::copy(&mut asset, &mut file).and_then(|_| file.sync_all()).map_err(|error| format!("{name}, {error}"))?;
+    }
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::rename(&part, to).map_err(|error| error.to_string())
+}
+
 /// one event into the pad, handled when it was the gamepad's or the touch
 /// screen's, so that the system does not take B for back.
 fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> InputStatus {
     match event {
         InputEvent::KeyEvent(key) => {
-            let Some(code) = button(key.key_code()) else { return InputStatus::Unhandled };
+            let Some(code) = button(key.key_code(), key.source().into()) else { return InputStatus::Unhandled };
             let mut pad = pad.lock().unwrap();
             // a phone's own back and menu keys leave the touch controls up
             pad.pad_used |= !matches!(key.key_code(), Keycode::Back | Keycode::Menu);
+            // the circle pad's keys push the left stick all the way
+            if let Some(way) = input::LEFT_STICK.iter().position(|&stick| stick == code) {
+                let bit = 1 << way;
+                let held = match key.action() {
+                    KeyAction::Down => KEY_STICK.fetch_or(bit, Ordering::Relaxed) | bit,
+                    KeyAction::Up => KEY_STICK.fetch_and(!bit, Ordering::Relaxed) & !bit,
+                    _ => KEY_STICK.load(Ordering::Relaxed),
+                };
+                let push = |less: u8, more: u8| (i32::from(held & more != 0) - i32::from(held & less != 0)) * STICK as i32;
+                pad.axes[0] = push(4, 8);
+                pad.axes[1] = push(1, 2);
+                return InputStatus::Handled;
+            }
             match key.action() {
                 KeyAction::Down => {
                     pad.keys.insert(code);
@@ -333,8 +444,10 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
                     (axis(Axis::Z), axis(Axis::Rz))
                 };
                 pad.pad_used |= [Axis::X, Axis::Y, Axis::HatX, Axis::HatY].iter().any(|&moved| axis(moved).abs() > 0.5);
-                pad.axes[0] = (axis(Axis::X) * STICK) as i32;
-                pad.axes[1] = (axis(Axis::Y) * STICK) as i32;
+                if KEY_STICK.load(Ordering::Relaxed) == 0 {
+                    pad.axes[0] = (axis(Axis::X) * STICK) as i32;
+                    pad.axes[1] = (axis(Axis::Y) * STICK) as i32;
+                }
                 pad.axes[3] = (right_x * STICK) as i32;
                 pad.axes[4] = (right_y * STICK) as i32;
                 // triggers and a d-pad that come as axes, as buttons
@@ -366,8 +479,26 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
 /// longer let go of keys the d-pad holds.
 static HATS_AS_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// an Android key as the R36S numbers it, which the frontend goes by.
-fn button(key: Keycode) -> Option<u16> {
+/// the circle pad's keys held, up, down, left and right's bits.
+static KEY_STICK: AtomicU8 = AtomicU8::new(0);
+
+/// a keyboard's keys, keycode and input, read as the game starts.
+static KEYBOARD: OnceLock<HashMap<u32, usize>> = OnceLock::new();
+
+/// what each of keys::INPUTS presses.
+const PRESSES: [u16; 19] = [A, B, X, Y, L1, R1, L2, R2, START, SELECT, UP, DOWN, LEFT, RIGHT, input::LEFT_STICK[0], input::LEFT_STICK[1], input::LEFT_STICK[2], input::LEFT_STICK[3], FN];
+
+/// AINPUT_SOURCE_KEYBOARD's and AINPUT_SOURCE_GAMEPAD's own bits.
+const KEYBOARD_SOURCE: u32 = 0x100;
+const GAMEPAD_SOURCE: u32 = 0x400;
+
+/// an Android key as the R36S numbers it, which the frontend goes by: a
+/// gamepad's as it is, a keyboard's as the Keyboard keys page has it.
+fn button(key: Keycode, source: u32) -> Option<u16> {
+    let typed = source & KEYBOARD_SOURCE != 0 && source & GAMEPAD_SOURCE == 0;
+    if matches!(key, Keycode::DpadUp | Keycode::DpadDown | Keycode::DpadLeft | Keycode::DpadRight) {
+        HATS_AS_KEYS.store(true, Ordering::Relaxed);
+    }
     let code = match key {
         Keycode::ButtonA => A,
         Keycode::ButtonB => B,
@@ -382,17 +513,12 @@ fn button(key: Keycode) -> Option<u16> {
         Keycode::ButtonSelect => SELECT,
         Keycode::ButtonStart => START,
         // Back too, which a phone has in place of FN
-        Keycode::ButtonMode | Keycode::Menu | Keycode::Back => FN,
-        Keycode::DpadUp | Keycode::DpadDown | Keycode::DpadLeft | Keycode::DpadRight => {
-            HATS_AS_KEYS.store(true, Ordering::Relaxed);
-            match key {
-                Keycode::DpadUp => UP,
-                Keycode::DpadDown => DOWN,
-                Keycode::DpadLeft => LEFT,
-                _ => RIGHT,
-            }
-        }
-        _ => return None,
+        Keycode::ButtonMode | Keycode::Menu | Keycode::Back | Keycode::Escape => FN,
+        Keycode::DpadUp if !typed => UP,
+        Keycode::DpadDown if !typed => DOWN,
+        Keycode::DpadLeft if !typed => LEFT,
+        Keycode::DpadRight if !typed => RIGHT,
+        _ => return KEYBOARD.get_or_init(keys::defaults).get(&u32::from(key)).map(|&input| PRESSES[input]),
     };
     Some(code)
 }
@@ -432,14 +558,139 @@ fn finish(code: i32) {
     }
 }
 
-/// the intent's "game" extra, the folder of the game to play.
-fn game_extra(app: &AndroidApp) -> Result<Option<String>, String> {
+/// the clipboard's text, for the keyboard's Paste: none where it has none,
+/// or the app may not read it.
+fn clipboard() -> Option<String> {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return None;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let vm = unsafe { JavaVM::from_raw(vm.cast()) }.ok()?;
+    let mut env = vm.attach_current_thread_permanently().ok()?;
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    // the references made go with the frame, this thread staying attached
+    let text = env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+        let name = env.new_string("clipboard")?;
+        let manager = env.call_method(&activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?.l()?;
+        if manager.is_null() {
+            return Ok(None);
+        }
+        let clip = env.call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? < 1 {
+            return Ok(None);
+        }
+        let item = env.call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[JValue::Int(0)])?.l()?;
+        let text = env.call_method(&item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", &[JValue::Object(&activity)])?.l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        let text = env.call_method(&text, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        Ok(Some(env.get_string(&text.into())?.into()))
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    text.ok().flatten()
+}
+
+/// registers Game's driverPicked, which the menu's Import driver waits on.
+fn register_picker(app: &AndroidApp) -> Result<(), String> {
+    // SAFETY: the activity's VM and activity, which live as long as the app
+    let (vm, activity) = unsafe { (JavaVM::from_raw(app.vm_as_ptr().cast()).map_err(|e| e.to_string())?, JObject::from_raw(app.activity_as_ptr().cast())) };
+    let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+    let done = (|| -> jni::errors::Result<()> {
+        let class = env.get_object_class(&activity)?;
+        let method = NativeMethod { name: "driverPicked".into(), sig: "(ILjava/lang/String;)V".into(), fn_ptr: driver_picked as *mut c_void };
+        env.register_native_methods(&class, &[method])
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    done.map_err(|e| e.to_string())
+}
+
+/// Game's lock that lets Wi-Fi broadcasts in, held while local wireless is on.
+fn wireless(on: bool) {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    if env.call_method(&activity, "wireless", "(Z)V", &[JValue::Bool(on.into())]).is_err() || env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        log::warn!("wireless: no lock for broadcasts");
+    }
+}
+
+/// the display's mode set to refresh so many times a second, 0 for the one
+/// the system picks, where a window's frame rate alone leaves it at 60.
+fn refresh_at(rate: f32) {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let _ = env.call_method(&activity, "refreshAt", "(F)V", &[rate.into()]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+/// the system's file picker for a driver, over the game, which goes on at
+/// once: false where it could not be asked.
+fn pick_driver() -> bool {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return false;
+    }
+    // SAFETY: the VM and activity android_main was given, which live as long
+    // as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return false };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return false };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let asked = env.call_method(&activity, "pickDriver", "()V", &[]).is_ok();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        return false;
+    }
+    asked
+}
+
+/// how Game's picker went: nothing picked, the driver going in, in under its
+/// folder's name, not a driver, or failed.
+extern "system" fn driver_picked(mut env: JNIEnv, _class: JClass, outcome: jint, name: JString) {
+    let name: Option<String> = if name.is_null() { None } else { env.get_string(&name).ok().map(Into::into) };
+    let picked = match (outcome, name) {
+        (0, _) => pocket_native::Picked::Nothing,
+        (1, _) => pocket_native::Picked::Installing,
+        (2, Some(name)) => pocket_native::Picked::Installed(name),
+        (3, _) => pocket_native::Picked::NotDriver,
+        _ => pocket_native::Picked::Failed,
+    };
+    log::info!("driver picked: {picked:?}");
+    pocket_native::driver_picked(picked);
+}
+
+/// one of the intent's extras: "game", the build folder of the game to
+/// play, or "root", the folder it is in.
+fn extra(app: &AndroidApp, name: &str) -> Result<Option<String>, String> {
     // SAFETY: the activity's VM and activity, which live as long as the app
     let (vm, activity) = unsafe { (JavaVM::from_raw(app.vm_as_ptr().cast()).map_err(|e| e.to_string())?, JObject::from_raw(app.activity_as_ptr().cast())) };
     let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
     let extra = (|| -> jni::errors::Result<Option<String>> {
         let intent = env.call_method(&activity, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
-        let key = env.new_string("game")?;
+        let key = env.new_string(name)?;
         let value = env.call_method(&intent, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&key)])?.l()?;
         if value.is_null() {
             return Ok(None);
@@ -547,6 +798,37 @@ fn display_rotation(app: &AndroidApp) -> u8 {
     rotation.unwrap_or(0) as u8
 }
 
+/// the highest refresh rate the display has at its resolution, 0 when not
+/// known: a 120 Hz phone's, which goes there when asked.
+fn display_refresh(app: &AndroidApp) -> f32 {
+    // SAFETY: the activity's VM and activity, which live as long as the app
+    let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return 0.0 };
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return 0.0 };
+    let rate = (|| -> jni::errors::Result<f32> {
+        let manager = env.call_method(&activity, "getWindowManager", "()Landroid/view/WindowManager;", &[])?.l()?;
+        let display = env.call_method(&manager, "getDefaultDisplay", "()Landroid/view/Display;", &[])?.l()?;
+        let mode = env.call_method(&display, "getMode", "()Landroid/view/Display$Mode;", &[])?.l()?;
+        let size = |env: &mut JNIEnv, mode: &JObject| -> jni::errors::Result<(i32, i32)> {
+            Ok((env.call_method(mode, "getPhysicalWidth", "()I", &[])?.i()?, env.call_method(mode, "getPhysicalHeight", "()I", &[])?.i()?))
+        };
+        let current = size(&mut env, &mode)?;
+        let mut most = env.call_method(&mode, "getRefreshRate", "()F", &[])?.f()?;
+        let modes = JObjectArray::from(env.call_method(&display, "getSupportedModes", "()[Landroid/view/Display$Mode;", &[])?.l()?);
+        for index in 0..env.get_array_length(&modes)? {
+            let other = env.get_object_array_element(&modes, index)?;
+            if size(&mut env, &other)? == current {
+                most = most.max(env.call_method(&other, "getRefreshRate", "()F", &[])?.f()?);
+            }
+        }
+        Ok(most)
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    rate.unwrap_or(0.0)
+}
+
 /// the device's accelerometer and gyroscope into the pad, on the 3DS's axes,
 /// as long as the app runs: the game's motion sensors read them in place of
 /// tilting with L2 and the right stick. Nothing happens on a device without.
@@ -599,4 +881,11 @@ fn read_motion(pad: &std::sync::Mutex<Pad>) {
             }
         }
     }
+}
+
+// in libnativewindow, which an app has to name: libandroid doesn't carry it
+// in the app's namespace, and nothing loaded without it
+#[link(name = "nativewindow")]
+unsafe extern "C" {
+    fn ANativeWindow_setFrameRate(window: *mut android_activity::ndk_sys::ANativeWindow, frame_rate: f32, compatibility: i8) -> i32;
 }

@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use zakuro_fs::extras::Extra;
 use zakuro_fs::{Cia, ExeFs, NcchHeader, RomImage};
 
 /// the files the build takes.
@@ -21,6 +22,8 @@ pub struct Game {
     /// 48x48 RGBA, from a decrypted game's icon data.
     pub icon: Option<Vec<u8>>,
     pub selected: bool,
+    /// its updates and mods found beside it, each ticked or not.
+    pub extras: Vec<(Extra, bool)>,
 }
 
 pub fn is_game(path: &Path) -> bool {
@@ -58,7 +61,7 @@ pub fn detect(path: &Path, kit: &Path, list: &[(String, String)]) -> Game {
         .or_else(|| smdh.as_ref().map(|(name, _)| name.clone()))
         .unwrap_or_else(|| path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned()));
     let status = status_of(&name, list);
-    Game { path: path.to_path_buf(), id, name, size, status, encrypted, icon: smdh.map(|(_, icon)| icon), selected: true }
+    Game { path: path.to_path_buf(), id, name, size, status, encrypted, icon: smdh.map(|(_, icon)| icon), selected: true, extras: Vec::new() }
 }
 
 /// the title id and the executable's header with where it starts, for a
@@ -102,10 +105,15 @@ fn smdh(path: &Path, header: &NcchHeader, offset: u64) -> Option<(String, Vec<u8
     if &icon[0..4] != b"SMDH" {
         return None;
     }
-    // English is the second of the sixteen titles, its short name first
-    let short = &icon[0x8 + 0x200..0x8 + 0x200 + 0x80];
-    let units: Vec<u16> = short.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    let name = String::from_utf16_lossy(&units).replace('\n', " ");
+    // English is the second of the sixteen titles, its short name first,
+    // the long one taken when it goes on from it ("Mario & Luigi" then
+    // "Mario & Luigi: Dream Team")
+    let text = |at: usize, len: usize| {
+        let units: Vec<u16> = icon[at..at + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        String::from_utf16_lossy(&units).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (short, long) = (text(0x8 + 0x200, 0x80), text(0x8 + 0x200 + 0x80, 0x100));
+    let name = if long.len() > short.len() && long.starts_with(short.trim_end_matches('…')) { long } else { short };
     Some((name, decode_icon(&icon[0x24C0..0x24C0 + 48 * 48 * 2])))
 }
 

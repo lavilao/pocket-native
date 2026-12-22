@@ -70,6 +70,11 @@ pub struct Probe {
     /// times it went black for one look between pictures.
     black: [[bool; 2]; 2],
     flashes: [u64; 2],
+    /// for each screen, the hash of the last look and the looks it changed.
+    looks: [(u64, u64); 2],
+    /// each look's two hashes, a line a frame, kept in looks.txt for
+    /// comparing two runs frame by frame.
+    seen: String,
 }
 
 impl Probe {
@@ -77,7 +82,7 @@ impl Probe {
         let out = PathBuf::from(format!("probe-{title_id:016X}"));
         let _ = std::fs::create_dir_all(&out);
         let speed = std::env::var("ZAKURO_PROBE_SPEED").ok().and_then(|speed| speed.parse().ok()).filter(|&speed: &f64| speed > 0.0);
-        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2] }
+        Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2], looks: [(0, 0); 2], seen: String::new() }
     }
 
     /// whether a handheld running at the probe's speed would be behind, as
@@ -111,6 +116,26 @@ impl Probe {
         }
     }
 
+    /// with ZAKURO_PROBE_LOOKS, looks at both screens every frame, counting
+    /// the frames each changed in.
+    pub fn look(&mut self, system: &mut System) {
+        use std::hash::{Hash, Hasher};
+        for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            system.read_screen_scaled(screen).0.hash(&mut hasher);
+            let hash = hasher.finish();
+            self.looks[index] = (hash, self.looks[index].1 + u64::from(hash != self.looks[index].0));
+        }
+        let _ = write!(self.seen, "{:016x} {:016x}", self.looks[0].0, self.looks[1].0);
+        // ZAKURO_PROBE_WORDS=address,address adds the game's words there to each frame's line
+        for address in std::env::var("ZAKURO_PROBE_WORDS").unwrap_or_default().split(',').filter_map(|word| u32::from_str_radix(word.trim_start_matches("0x"), 16).ok()) {
+            let mut word = [0u8; 4];
+            system.memory.read_bytes_quiet(address, &mut word);
+            let _ = write!(self.seen, " {:08x}", u32::from_le_bytes(word));
+        }
+        let _ = writeln!(self.seen);
+    }
+
     /// A for twenty frames out of forty, Start in place of every tenth.
     pub fn buttons(frame: u64) -> PadState {
         FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
@@ -121,8 +146,12 @@ impl Probe {
         }
     }
 
-    /// the frames to keep the screens of, eight through the run.
+    /// the frames to keep the screens of, eight through the run, or those
+    /// ZAKURO_PROBE_SHOTS lists (10,20-25)
     pub fn shot_frames(&self) -> HashSet<u64> {
+        if let Ok(list) = std::env::var("ZAKURO_PROBE_SHOTS") {
+            return list.split(',').filter_map(|part| part.split_once('-').map_or_else(|| part.parse().ok().map(|at| at..=at), |(a, b)| Some(a.parse().ok()?..=b.parse().ok()?))).flatten().collect();
+        }
         let every = (self.frames / 8).max(1);
         (1..=8).map(|n| n * every - 1).collect()
     }
@@ -166,6 +195,10 @@ impl Probe {
             let _ = writeln!(report, "- At {:.0}% speed: {} of {ran} frames skipped", speed * 100.0, self.skipped);
         }
         let _ = writeln!(report, "- Black flashes: {} top, {} bottom", self.flashes[0], self.flashes[1]);
+        if self.looks[0].1 + self.looks[1].1 > 0 {
+            let _ = writeln!(report, "- Screen changes: {} top, {} bottom", self.looks[0].1, self.looks[1].1);
+            let _ = std::fs::write(self.out.join("looks.txt"), &self.seen);
+        }
         // how busy the game keeps the console's CPU, which a lower CPU clock
         // only helps near the top of
         let instructions = (system.interpreted_instructions + system.recompiled_instructions) / ran.max(1);

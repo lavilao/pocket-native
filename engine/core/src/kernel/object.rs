@@ -1,5 +1,7 @@
 //! kernel objects and the per-process handle table.
 
+use serde::{Deserialize, Serialize};
+
 use rustc_hash::FxHashMap as HashMap;
 
 use zakuro_common::VAddr;
@@ -15,10 +17,10 @@ pub const CURRENT_PROCESS: Handle = 0xFFFF_8001;
 pub const CURRENT_THREAD: Handle = 0xFFFF_8000;
 
 /// index into the kernel's object slab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum KObject {
     Thread(ThreadId),
     Event(Event),
@@ -55,7 +57,7 @@ impl KObject {
 
 /// a block of memory shared between processes, or between a process and a
 /// service. GSP and HID both hand one of these to the game.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedMemory {
     pub name: String,
     /// address in the owning process, or 0 when the kernel picks.
@@ -67,7 +69,7 @@ pub struct SharedMemory {
 }
 
 /// the game's end of a connection to a service.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientSession {
     /// which HLE service handles requests on this session.
     pub service: String,
@@ -76,21 +78,27 @@ pub struct ClientSession {
 }
 
 /// one slab entry.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Slot {
     object: KObject,
     /// number of handles naming this object.
     refcount: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ObjectStore {
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
+    /// a count that moves whenever an object a wait could end on may have
+    /// changed.
+    changes: u64,
+    /// ended threads whose object went, their places free for new ones
+    pub(crate) ended_threads: Vec<super::thread::ThreadId>,
 }
 
 impl ObjectStore {
     pub fn insert(&mut self, object: KObject) -> ObjectId {
+        self.changes += 1;
         let slot = Slot {
             object,
             refcount: 0,
@@ -112,10 +120,11 @@ impl ObjectStore {
     }
 
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut KObject> {
-        self.slots
-            .get_mut(id.0 as usize)
-            .and_then(|s| s.as_mut())
-            .map(|s| &mut s.object)
+        let object = self.slots.get_mut(id.0 as usize).and_then(|s| s.as_mut()).map(|s| &mut s.object);
+        if matches!(object, Some(KObject::Event(_) | KObject::Timer(_) | KObject::Semaphore(_) | KObject::Mutex(_))) {
+            self.changes += 1;
+        }
+        object
     }
 
     /// counts one more holder, which the kernel's own services use to keep an
@@ -126,6 +135,11 @@ impl ObjectStore {
         }
     }
 
+    /// how many hold an object.
+    pub(crate) fn holders(&self, id: ObjectId) -> u32 {
+        self.slots.get(id.0 as usize).and_then(Option::as_ref).map_or(0, |slot| slot.refcount)
+    }
+
     /// counts one holder less, freeing the object with the last.
     pub(crate) fn release(&mut self, id: ObjectId) {
         let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) else {
@@ -133,9 +147,16 @@ impl ObjectStore {
         };
         slot.refcount = slot.refcount.saturating_sub(1);
         if slot.refcount == 0 {
-            self.slots[id.0 as usize] = None;
+            self.changes += 1;
+            if let Some(Slot { object: KObject::Thread(thread), .. }) = self.slots[id.0 as usize].take() {
+                self.ended_threads.push(thread);
+            }
             self.free.push(id.0);
         }
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (ObjectId, &KObject)> {
@@ -146,7 +167,7 @@ impl ObjectStore {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct HandleTable {
     entries: HashMap<Handle, ObjectId>,
     next: Handle,

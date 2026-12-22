@@ -1,5 +1,7 @@
 //! hid:USER, buttons, circle pad, touch screen and motion sensors.
 
+use serde::{Deserialize, Serialize};
+
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, SharedMemory};
@@ -60,8 +62,9 @@ bitflags::bitflags! {
 }
 
 /// what the frontend feeds in each frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputState {
+    #[serde(with = "zakuro_common::serial::flags")]
     pub buttons: PadState,
     /// circle pad, -1.0 to 1.0 on each axis.
     pub circle_x: f32,
@@ -78,9 +81,11 @@ pub struct InputState {
     /// acceleration in g and the rotation in degrees a second, on the
     /// 3DS's axes, x to the right, y out of the screen and z down it.
     pub motion: Option<([f32; 3], [f32; 3])>,
+    /// the player blowing into the microphone.
+    pub blow: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct HidState {
     /// the block and the events, the service's to keep: each GetIPCHandles
     /// gets handles of its own, a title closing them and asking again new ones
@@ -89,6 +94,7 @@ pub struct HidState {
     /// the physical pages behind the block.
     pub shared_memory_paddr: u32,
     pub event_objects: Vec<crate::kernel::object::ObjectId>,
+    #[serde(with = "zakuro_common::serial::flags")]
     pub previous: PadState,
     pub pad_index: u32,
     pub touch_index: u32,

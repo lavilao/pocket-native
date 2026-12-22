@@ -33,18 +33,15 @@ jobs:
           jar="$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)"
           # JDK 17, whose javac output d8 in the build tools takes
           [ -d "${JAVA_HOME_17_X64:-}" ] && export JAVA_HOME="$JAVA_HOME_17_X64"
-          export PATH="$JAVA_HOME/bin:$PATH" BUILD_TOOLS_BIN="$tools" ANDROID_JAR="$jar"
+          export PATH="$JAVA_HOME/bin:$PATH" BUILD_TOOLS_BIN="$tools" ANDROID_JAR="$jar" ABI=armeabi-v7a
           "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
               -o libpocketnative.so target/armv7-linux-androideabi/release/libpocketnative.so
-          rm -rf assets-out && mkdir -p assets-out/titles
-          for profile in titles/*/profile.toml; do
-              mkdir -p "assets-out/$(dirname "$profile")"
-              cp "$profile" "assets-out/$profile"
-          done
+          rm -rf assets-out && mkdir -p assets-out
+          cp -r titles assets-out/
           python3 tools/third_party.py assets-out/THIRD_PARTY_LICENSES.txt pocket-native-android armv7-linux-androideabi >/dev/null
           cp LICENSE CREDITS.md assets/fonts/OFL.txt assets-out/
           bash scripts/android/make_apk.sh io.github.pocketnative.test "Pocket Native (test)" \
-              libpocketnative.so assets-out pocket-native-32bit.apk test.keystore armeabi-v7a
+              libpocketnative.so assets-out pocket-native-32bit.apk test.keystore
       - uses: actions/upload-artifact@v4
         with:
           name: pocket-native-32bit-apk

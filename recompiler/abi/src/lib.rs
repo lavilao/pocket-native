@@ -1,6 +1,16 @@
 //! the interface between the code 3dsrecomp generates and the programs that
 //! run it. recomp.h is the C side and this is the same thing in Rust, which
 //! a test holds to the header's layout. docs/interface.md describes it.
+//! mods has the code mods a library is built with and carries, layout the
+//! folders a game's files are in, and cheats
+//! the cheat files that some of them come from, found the patches that
+//! find their place by the game's code.
+
+pub mod cheats;
+pub mod found;
+pub mod folders;
+pub mod live;
+pub mod mods;
 
 use std::ffi::{c_char, c_void, CStr};
 #[cfg(feature = "load")]
@@ -12,6 +22,10 @@ pub const HEADER: &str = include_str!("../recomp.h");
 
 /// the interface version, which code has to match to be run.
 pub const ABI: u32 = 8;
+
+/// the version a library built with code mods says it is, which engines
+/// from before code mods refuse rather than run it on the code without them.
+pub const ABI_MODS: u32 = 9;
 
 /// the oldest version the host still runs, whose code stops at every svc
 /// and never reaches the host's.
@@ -171,6 +185,20 @@ pub struct Library {
     placed: std::sync::RwLock<Vec<(u32, u32, usize)>>,
     /// built with RECOMP_FASTMEM, so the host has to give it Context::fastmem.
     fastmem: bool,
+    /// its recomp_shared, none in a library from before it.
+    shared: Option<*mut u8>,
+    /// the code mods it was built with: their stamp, and the bytes they
+    /// changed as an IPS32 patch of the code.
+    mods: Option<(u64, *const u8, usize)>,
+    /// the modules it was translated from, by name, with their hashes, none
+    /// in a library from before the list.
+    module_hashes: Option<Vec<(String, u64)>>,
+    /// the code its functions came from, see [live], none in a library from
+    /// before that, those written by hand, and the way out of translated
+    /// ones.
+    ranges: Option<(*const [u32; 3], usize)>,
+    replaced: *const live::Replaced,
+    taken_out: usize,
     /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
@@ -200,6 +228,24 @@ impl Library {
             };
             let mut code = Library::linked(&linked)?;
             code.fastmem = symbol(b"recomp_fastmem").is_ok();
+            code.shared = symbol(b"recomp_shared").ok().map(|shared| shared as *mut u8);
+            code.mods = symbol(b"recomp_mods_stamp").ok().map(|stamp| {
+                let size = symbol(b"recomp_mods_size").map_or(0, |size| *(size as *const u32) as usize);
+                let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
+                (*(stamp as *const u64), patch, if patch.is_null() { 0 } else { size })
+            });
+            if let Ok(text) = symbol(b"recomp_module_hashes") {
+                let text = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
+                code.module_hashes = Some(text.lines().filter_map(|line| {
+                    let (name, hash) = line.rsplit_once(' ')?;
+                    Some((name.to_owned(), u64::from_str_radix(hash, 16).ok()?))
+                }).collect());
+            }
+            if let (Ok(ranges), Ok(count)) = (symbol(b"recomp_ranges"), symbol(b"recomp_range_count")) {
+                code.ranges = Some((ranges as *const [u32; 3], *(count as *const u32) as usize));
+                code.replaced = symbol(b"recomp_replaced").map_or(std::ptr::null(), |replaced| replaced as *const live::Replaced);
+                code.taken_out = symbol(b"recomp_taken_out").map_or(0, |out| out as usize);
+            }
             code._library = Some(library);
             Ok(code)
         }
@@ -211,10 +257,71 @@ impl Library {
         self.fastmem
     }
 
+    /// whether another core's code may run beside this one, its strex and
+    /// swp atomic then; set before any of it runs.
+    pub fn set_shared(&self, shared: bool) {
+        if let Some(flag) = self.shared {
+            // SAFETY: the library's own byte for this, nothing running yet
+            unsafe { *flag = shared as u8 }
+        }
+    }
+
+    /// the stamp of the code mods it was built with and the patch of what
+    /// they changed in the code, none for a library built with none.
+    pub fn code_mods(&self) -> Option<(u64, &[u8])> {
+        // SAFETY: the patch lives as long as the library does
+        self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
+    }
+
+    /// whether the library lists the modules it was translated from.
+    pub fn knows_modules(&self) -> bool {
+        self.module_hashes.is_some()
+    }
+
+    /// the hash of the module called name the library was translated from,
+    /// see [mods::module_hash].
+    pub fn module_hash(&self, name: &str) -> Option<u64> {
+        self.module_hashes.as_ref()?.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
+    }
+
+    /// whether the library says which code its functions came from, so that
+    /// the host can change it while the game runs.
+    pub fn knows_code(&self) -> bool {
+        self.ranges.is_some()
+    }
+
+    /// the functions with code in changed, the guest's addresses in order.
+    pub fn homes(&self, changed: &[std::ops::Range<u32>]) -> std::collections::BTreeSet<u32> {
+        // SAFETY: the table lives as long as the library does
+        self.ranges.map(|(ranges, count)| live::homes(unsafe { std::slice::from_raw_parts(ranges, count) }, changed)).unwrap_or_default()
+    }
+
+    /// every way into a function that homes gave, those written by hand for
+    /// code of it too.
+    pub fn ways_in(&self, home: u32) -> Vec<live::WayIn> {
+        let code = |address: u32| self.entries().binary_search_by_key(&address, |entry| entry.address).ok().map(|i| self.entries()[i].code);
+        // SAFETY: home is the library's, and its entry point the function
+        let mut ways = code(live::entry(home)).map_or_else(Vec::new, |code| unsafe { live::ways_in(home, code, self.taken_out) });
+        let mut at = self.replaced;
+        while !at.is_null() {
+            // SAFETY: the table ends with one that has no code
+            let (replaced, next) = unsafe { (&*at, at.add(1)) };
+            let Some(original) = replaced.original else { break };
+            if replaced.home == live::entry(home) {
+                ways.push(live::WayIn::Code(original as usize));
+                ways.extend(code(replaced.address).map(|code| live::WayIn::Code(code as usize)));
+            }
+            at = next;
+        }
+        ways.sort_unstable();
+        ways.dedup();
+        ways
+    }
+
     /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
-        if !(OLDEST_ABI..=ABI).contains(&linked.abi) {
-            return Err(format!("it was built for version {} of the interface, this is {ABI}", linked.abi));
+        if !(OLDEST_ABI..=ABI_MODS).contains(&linked.abi) {
+            return Err(format!("it was built for version {} of the interface, this is {ABI_MODS}", linked.abi));
         }
         Ok(Library {
             entries: linked.entries as *const Entry,
@@ -223,6 +330,12 @@ impl Library {
             module_count: linked.module_count as usize,
             placed: std::sync::RwLock::new(Vec::new()),
             fastmem: false,
+            shared: None,
+            mods: None,
+            module_hashes: None,
+            ranges: None,
+            replaced: std::ptr::null(),
+            taken_out: 0,
             #[cfg(feature = "load")]
             _library: None,
         })
@@ -360,5 +473,37 @@ int main(void) {
             lines.push(format!("{name} {value}"));
         }
         assert_eq!(header, lines);
+    }
+
+    /// a library built with code mods gives back their stamp and patch, one
+    /// built with none gives none.
+    #[cfg(all(unix, feature = "load"))]
+    #[test]
+    fn a_library_carries_its_code_mods() {
+        let dir = std::env::temp_dir().join(format!("recomp-abi-mods-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("recomp.h"), HEADER).unwrap();
+        let tables = "#include \"recomp.h\"\nRECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;\nRECOMP_EXPORT const uint32_t recomp_entry_count = 0;\nRECOMP_EXPORT const Entry recomp_entries[1];\nRECOMP_EXPORT const uint32_t recomp_module_count = 0;\nRECOMP_EXPORT const Module recomp_modules[1];\n";
+        std::fs::write(dir.join("entries.c"), tables).unwrap();
+        let patch: Vec<u8> = (0..100u8).collect();
+        std::fs::write(dir.join("mods.c"), mods::source(0x0123_4567_89AB_CDEF, &patch)).unwrap();
+        std::fs::write(dir.join("modules.c"), mods::modules_source(&[("DllField".to_owned(), 0xFEDC_BA98_7654_3210), ("a\"b\\c".to_owned(), 1)])).unwrap();
+        let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+        let build = |name: &str, sources: &[&str]| {
+            Command::new(&compiler).args(["-w", "-shared", "-fPIC", "-o", name]).args(sources).current_dir(&dir).status().is_ok_and(|status| status.success())
+        };
+        if !build("with.so", &["entries.c", "mods.c", "modules.c"]) || !build("without.so", &["entries.c"]) {
+            eprintln!("no C compiler to build a library with, its code mods went unchecked");
+            return;
+        }
+        let with = Library::open(&dir.join("with.so")).unwrap();
+        assert_eq!(with.code_mods(), Some((0x0123_4567_89AB_CDEF, &patch[..])));
+        assert_eq!((with.module_hash("DllField"), with.module_hash("DllBag")), (Some(0xFEDC_BA98_7654_3210), None));
+        // a name that would close the C string comes back whole
+        assert_eq!(with.module_hash("a\"b\\c"), Some(1));
+        let without = Library::open(&dir.join("without.so")).unwrap();
+        assert_eq!((without.code_mods(), without.knows_modules()), (None, false));
+        drop(with);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
