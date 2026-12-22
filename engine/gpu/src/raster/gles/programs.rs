@@ -213,7 +213,8 @@ pub(super) fn at_compiler(sources: [&str; 2]) {
         len.store(source.len(), Relaxed);
     }
     // SAFETY: gettid has no arguments and cannot fail
-    let thread = if present.is_empty() { 0 } else { unsafe { libc::syscall(libc::SYS_gettid) } };
+    // syscall's result is 32 bits wide on a 32-bit device
+    let thread = if present.is_empty() { 0 } else { unsafe { libc::syscall(libc::SYS_gettid) as i64 } };
     AT_COMPILER.thread.store(thread, Relaxed);
 }
 
@@ -246,7 +247,7 @@ pub(super) fn drawing(fingerprint: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     thread_local! {
         // SAFETY: gettid has no arguments and cannot fail
-        static THREAD: i64 = unsafe { libc::syscall(libc::SYS_gettid) };
+        static THREAD: i64 = unsafe { libc::syscall(libc::SYS_gettid) as i64 };
     }
     if fingerprint != 0 {
         DRAWING.1.store(THREAD.with(|thread| *thread), Relaxed);
@@ -268,7 +269,7 @@ pub unsafe fn note_compiler_crash(log: libc::c_int, pc: u64) {
     let write = |file: libc::c_int, bytes: &[u8]| {
         libc::write(file, bytes.as_ptr().cast(), bytes.len());
     };
-    let thread = libc::syscall(libc::SYS_gettid);
+    let thread = libc::syscall(libc::SYS_gettid) as i64;
     let fingerprint = if AT_COMPILER.thread.load(Relaxed) == thread {
         write(log, b"the driver's compiler crashed on this, the next runs draw what needs it in software:\n");
         for (pointer, len) in &AT_COMPILER.sources {
