@@ -1,5 +1,13 @@
 # Pokémon Ultra Sun on Redmi 9A
 
+## 2026-12-24
+
+- Vulkan renderer fixed on PowerVR Rogue GE8320 (`1.13@5776728`, `driver id 7`) and merged into `master` (`e3de1de..f680fde`). See `WORKLOG-vulkan-powervr.md` for full details.
+- Summary of fixes:
+  - Dropped `VK_EXT_extended_dynamic_state` (`e3de1de`), keeping core Vulkan 1.0 dynamic states including stencil reference/compare mask/write mask (`1ed2c28`) so per-frame stencil reference changes no longer trigger ~1.2 s PowerVR pipeline compiles and black freezes.
+  - Added on-disk `VkPipelineCache` saved only when idle (`47996c0`, `7351fe7`, `24269ab`), cutting subsequent startup warmup to ~4 s.
+  - Enabled graphics render-pass copies/transfers (`Device.paints`) for PowerVR (`driver id 7`, `f680fde`), fixing the compute storage-image transfer bug that left screens grey/black. Both screens now render cleanly at 100% speed (30 fps).
+
 ## 2026-12-03
 
 - A CI build (`ultra-sun-powervr-bias`) added texture probes: `ZAKURO_PVR_TEXTURE` rewrites the fetches (`no-bias` two-argument `texture()`, `literal-bias` a constant bias, `lod-zero` `textureLod` at 0), and `ZAKURO_FS_DEBUG=sample` draws every program with a one-sampler fragment (`out_color = texture(texture0, uv)`) over the game's own vertex stage.
