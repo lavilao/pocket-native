@@ -37,8 +37,9 @@ pub(crate) struct Device {
     pub(crate) name: String,
     /// the driver's name and version, as it gives them
     pub(crate) driver: String,
-    /// Mali, by ARM's driver or PanVK: it draws in tiles, and a picture's
-    /// copy by compute shader takes it twice what drawing the picture does
+    /// Mali (ARM's driver or PanVK) and PowerVR (Imagination): they draw in
+    /// tiles, where copies by compute shader are slower on Mali and broken on
+    /// PowerVR Rogue (storage-image display transfers leave the screen grey).
     pub(crate) paints: bool,
     /// the driver takes enough push constants for a draw's constants and its
     /// vertex program's: Mali keeps those used the most in registers, where
@@ -247,7 +248,7 @@ impl Device {
             #[cfg(target_os = "android")]
             turnip: driver.contains("(driver id 18)"),
             pushes,
-            paints: driver.contains("(driver id 20)") || driver.contains("(driver id 9)") || std::env::var_os("ZAKURO_VK_PAINT").is_some(),
+            paints: driver.contains("(driver id 20)") || driver.contains("(driver id 9)") || driver.contains("(driver id 7)") || std::env::var_os("ZAKURO_VK_PAINT").is_some(),
             driver,
             largest,
             pool,
