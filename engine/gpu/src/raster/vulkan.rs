@@ -747,7 +747,8 @@ pub(crate) struct Baked {
     pub(crate) depth_write: bool,
     /// raw vk::CompareOp
     pub(crate) depth_compare: i32,
-    /// stencil test, ops, masks and reference, fixed in the pipeline
+    /// stencil test, ops and compare, fixed in the pipeline; the reference and
+    /// masks stay dynamic, which core Vulkan 1.0 already allows
     pub(crate) stencil: Option<StencilState>,
     /// the stride of each vertex binding, in bytes
     pub(crate) strides: [u32; 16],
@@ -761,9 +762,6 @@ pub(crate) struct StencilState {
     pub(crate) depth_fail: i32,
     /// raw vk::CompareOp
     pub(crate) compare: i32,
-    pub(crate) reference: u8,
-    pub(crate) compare_mask: u8,
-    pub(crate) write_mask: u8,
 }
 
 impl Default for Baked {
@@ -1002,10 +1000,7 @@ impl Device {
                 .fail_op(vk::StencilOp::from_raw(stencil.fail))
                 .pass_op(vk::StencilOp::from_raw(stencil.pass))
                 .depth_fail_op(vk::StencilOp::from_raw(stencil.depth_fail))
-                .compare_op(vk::CompareOp::from_raw(stencil.compare))
-                .compare_mask(u32::from(stencil.compare_mask))
-                .write_mask(u32::from(stencil.write_mask))
-                .reference(u32::from(stencil.reference));
+                .compare_op(vk::CompareOp::from_raw(stencil.compare));
             depth = depth.stencil_test_enable(true).front(face).back(face);
         }
         let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(vk::BlendFactor::ONE);
@@ -1024,7 +1019,14 @@ impl Device {
         let attachments = [attachment];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..usize::from(!baked.depth_only)]);
         // only the states core Vulkan 1.0 lets a pipeline keep dynamic
-        let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
+        let states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+        ];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)

@@ -160,6 +160,8 @@ struct Cache {
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
     constant: Option<[u32; 4]>,
+    /// stencil reference, compare mask and write mask, last set
+    stencil_values: Option<(u32, u32, u32)>,
     images: [Option<(vk::ImageView, vk::Sampler)>; 7],
     shadow: Option<vk::ImageView>,
     buffers: [Option<(vk::Buffer, u64, u64)>; 3],
@@ -2028,7 +2030,7 @@ impl VkExec {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
             let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
             let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            let stencil = baked.stencil.map_or("-".to_owned(), |s| format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", s.fail as u8, s.pass as u8, s.depth_fail as u8, s.compare as u8, s.reference, s.compare_mask, s.write_mask));
+            let stencil = baked.stencil.map_or("-".to_owned(), |s| format!("{:02x}{:02x}{:02x}{:02x}", s.fail as u8, s.pass as u8, s.depth_fail as u8, s.compare as u8));
             let strides: String = baked.strides.iter().map(|stride| format!("{stride:08x}")).collect();
             let line = format!(
                 "{blend} {mask:x} {depth_only} {cull:x} {depth_test} {depth_write} {compare:x} {stencil} {color} {depth} {key} {strides}\t{name:016x}",
@@ -2231,7 +2233,8 @@ impl VkExec {
         let stencil = if stencil == "-" {
             None
         } else {
-            if stencil.len() != 14 {
+            // older lines kept the reference and masks too, which are dynamic now
+            if stencil.len() != 8 && stencil.len() != 14 {
                 return Err("a kept pipeline's line has a bad stencil".into());
             }
             let byte = |at: usize| u8::from_str_radix(&stencil[at..at + 2], 16).map_err(|_| "a kept pipeline's line has a bad stencil".to_owned());
@@ -2240,9 +2243,6 @@ impl VkExec {
                 pass: i32::from(byte(2)?),
                 depth_fail: i32::from(byte(4)?),
                 compare: i32::from(byte(6)?),
-                reference: byte(8)?,
-                compare_mask: byte(10)?,
-                write_mask: byte(12)?,
             })
         };
         if strides.len() != 128 {
@@ -2434,9 +2434,6 @@ impl VkExec {
             pass: VK_STENCIL_OPS[((op >> 8) & 7) as usize].as_raw(),
             depth_fail: VK_STENCIL_OPS[((op >> 4) & 7) as usize].as_raw(),
             compare: COMPARE_OPS[((test >> 4) & 7) as usize].as_raw(),
-            reference: ((test >> 16) & 0xFF) as u8,
-            compare_mask: ((test >> 24) & 0xFF) as u8,
-            write_mask: if writable { ((test >> 8) & 0xFF) as u8 } else { 0 },
         });
         let vertex_strides: [u32; 16] = std::array::from_fn(|slot| strides[slot] as u32);
         let baked = Baked {
@@ -2588,6 +2585,16 @@ impl VkExec {
             if cache.constant != Some(constant_key) {
                 device.device.cmd_set_blend_constants(command, &constant);
                 cache.constant = Some(constant_key);
+            }
+            if let Some((test, _, writable)) = job.stencil {
+                let values = ((test >> 16) & 0xFF, (test >> 24) & 0xFF, if writable { (test >> 8) & 0xFF } else { 0 });
+                if cache.stencil_values != Some(values) {
+                    let all = vk::StencilFaceFlags::FRONT_AND_BACK;
+                    device.device.cmd_set_stencil_reference(command, all, values.0);
+                    device.device.cmd_set_stencil_compare_mask(command, all, values.1);
+                    device.device.cmd_set_stencil_write_mask(command, all, values.2);
+                    cache.stencil_values = Some(values);
+                }
             }
             if device.pushes {
                 if let Submit::Shaded { uniforms, uniforms_hash, .. } = &job.geometry {
