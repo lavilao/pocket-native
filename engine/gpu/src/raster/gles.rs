@@ -7355,7 +7355,7 @@ mod tests {
         let framebuffer = device.framebuffer(pass, &[image.view], (size, size)).unwrap();
         let (vertex_module, fragment_module) = (device.module(&vertex_spirv).unwrap(), device.module(&fragment_spirv).unwrap());
         let (bindings, attributes) = vulkan::triangles_input();
-        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])).unwrap();
+        let pipeline = device.pipeline(vk::PipelineCache::null(), &layout, pass, vertex_module, fragment_module, Baked::default(), (&bindings, &attributes, [0x34; 16])).unwrap();
         let fill = |bytes: &[u8], usage| {
             let buffer = device.buffer(bytes.len() as u64, usage).unwrap();
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.mapped, bytes.len()) };
@@ -7376,17 +7376,6 @@ mod tests {
                 device.device.cmd_set_viewport(command, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: SIZE as f32, height: SIZE as f32, min_depth: 0.0, max_depth: 1.0 }]);
                 device.device.cmd_set_scissor(command, 0, &[area]);
                 device.device.cmd_set_blend_constants(command, &[0.0; 4]);
-                device.device.cmd_set_stencil_compare_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0xFF);
-                device.device.cmd_set_stencil_write_mask(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
-                device.device.cmd_set_stencil_reference(command, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
-                let dynamic = device.dynamic.as_ref().unwrap();
-                dynamic.cmd_set_cull_mode(command, vk::CullModeFlags::NONE);
-                dynamic.cmd_set_front_face(command, vk::FrontFace::CLOCKWISE);
-                dynamic.cmd_set_depth_test_enable(command, false);
-                dynamic.cmd_set_depth_write_enable(command, false);
-                dynamic.cmd_set_depth_compare_op(command, vk::CompareOp::ALWAYS);
-                dynamic.cmd_set_stencil_test_enable(command, false);
-                dynamic.cmd_set_stencil_op(command, vk::StencilFaceFlags::FRONT_AND_BACK, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
                 let draw_info = [vk::DescriptorBufferInfo::default().buffer(draw_buffer.buffer).range(vk::WHOLE_SIZE)];
                 let tables_info = [vk::DescriptorBufferInfo::default().buffer(tables_buffer.buffer).range(vk::WHOLE_SIZE)];
                 let writes = [
@@ -7394,7 +7383,7 @@ mod tests {
                     vk::WriteDescriptorSet::default().dst_binding(vulkan::TABLES).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
                 ];
                 device.push.as_ref().unwrap().cmd_push_descriptor_set(command, vk::PipelineBindPoint::GRAPHICS, layout.pipeline, 0, &writes);
-                dynamic.cmd_bind_vertex_buffers2(command, 0, &[vertex_buffer.buffer], &[0], None, Some(&[vulkan::VERTEX_STRIDE as u64]));
+                device.device.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer.buffer], &[0]);
                 device.device.cmd_draw(command, 3, 1, 0, 0);
                 device.device.cmd_end_render_pass(command);
             })

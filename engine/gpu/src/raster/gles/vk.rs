@@ -1,5 +1,5 @@
 use super::*;
-use crate::raster::vulkan::{self, Baked, Buffer, Device, Image, Layout};
+use crate::raster::vulkan::{self, Baked, Buffer, Device, Image, Layout, StencilState};
 use ash::vk;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -160,10 +160,6 @@ struct Cache {
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
     constant: Option<[u32; 4]>,
-    depth: Option<(bool, i32, bool)>,
-    stencil: Option<(u32, u32, bool)>,
-    stencil_off: bool,
-    cull: Option<u32>,
     images: [Option<(vk::ImageView, vk::Sampler)>; 7],
     shadow: Option<vk::ImageView>,
     buffers: [Option<(vk::Buffer, u64, u64)>; 3],
@@ -800,10 +796,20 @@ fn save_spirv(path: &std::path::Path, words: &[u32]) {
 
 fn keep_pipeline(path: &std::path::Path, line: &str) {
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-        use std::io::Write;
-        let new = !path.exists();
+        use std::io::{BufRead, Write};
+        let mut fresh = !path.exists();
+        if !fresh {
+            let stale = std::fs::File::open(path).ok().is_some_and(|file| {
+                let mut first = String::new();
+                BufRead::read_line(&mut std::io::BufReader::new(file), &mut first).is_ok() && first.trim_end() != PIPELINES_HEADER
+            });
+            if stale {
+                std::fs::File::create(path)?;
+                fresh = true;
+            }
+        }
         std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| {
-            if new {
+            if fresh {
                 writeln!(file, "{PIPELINES_HEADER}")?;
             }
             writeln!(file, "{line}")
@@ -889,8 +895,8 @@ pub(super) fn start() -> Result<(), String> {
     Ok(())
 }
 
-fn shaded_input(key: &[u8]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
-    let bindings = (0..key.len() as u32).map(|slot| vk::VertexInputBindingDescription::default().binding(slot).stride(0).input_rate(vk::VertexInputRate::VERTEX)).collect();
+fn shaded_input(key: &[u8], strides: &[u32; 16]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>) {
+    let bindings = (0..key.len() as u32).map(|slot| vk::VertexInputBindingDescription::default().binding(slot).stride(strides[slot as usize]).input_rate(vk::VertexInputRate::VERTEX)).collect();
     let attributes = key.iter().enumerate().map(|(slot, &format)| vk::VertexInputAttributeDescription::default().location(slot as u32).binding(slot as u32).format(attribute_format(format)).offset(0)).collect();
     (bindings, attributes)
 }
@@ -1953,14 +1959,26 @@ impl VkExec {
         if let Some(&pipeline) = program.pipelines.get(&(baked, pass, key)) {
             return Ok(pipeline);
         }
-        let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs]) };
+        let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs], &baked.strides) };
         let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
             let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
             let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            let line = format!("{blend} {:x} {} {} {} {key}\t{name:016x}", baked.color_mask, baked.depth_only as u8, format(color), format(depth));
+            let stencil = baked.stencil.map_or("-".to_owned(), |s| format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", s.fail as u8, s.pass as u8, s.depth_fail as u8, s.compare as u8, s.reference, s.compare_mask, s.write_mask));
+            let strides: String = baked.strides.iter().map(|stride| format!("{stride:08x}")).collect();
+            let line = format!(
+                "{blend} {mask:x} {depth_only} {cull:x} {depth_test} {depth_write} {compare:x} {stencil} {color} {depth} {key} {strides}\t{name:016x}",
+                mask = baked.color_mask,
+                depth_only = baked.depth_only as u8,
+                cull = baked.cull,
+                depth_test = baked.depth_test as u8,
+                depth_write = baked.depth_write as u8,
+                compare = baked.depth_compare,
+                color = format(color),
+                depth = format(depth),
+            );
             if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(fnv_bytes(line.as_bytes()))) {
                 keep_pipeline(path, &line);
             }
@@ -2062,8 +2080,8 @@ impl VkExec {
             for _ in 0..warmers().min(stages.len()) {
                 scope.spawn(|| {
                     while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs]);
-                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked { blend: None, color_mask: 0xF, depth_only: false }, (&bindings, &attributes, [0x34; 16])) {
+                        let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs], &[0; 16]);
+                        match device.pipeline(cache, layout, pass, vertex, fragment, Baked::default(), (&bindings, &attributes, [0x34; 16])) {
                             Ok(pipeline) => {
                                 unsafe { device.device.destroy_pipeline(pipeline, None) };
                                 made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2082,11 +2100,52 @@ impl VkExec {
     /// a pipeline an earlier run kept, made before the game draws
     pub(super) fn make_kept(&mut self, program: glow::Program, line: &str) -> Result<(), String> {
         let fields: Vec<&str> = line.split('\t').next().unwrap_or_default().split(' ').collect();
-        let &[blend, mask, depth_only, color, depth, key] = fields.as_slice() else { return Err("a kept pipeline's line has the wrong fields".into()) };
+        let &[blend, mask, depth_only, cull, depth_test, depth_write, depth_compare, stencil, color, depth, key, strides] = fields.as_slice() else {
+            return Err("a kept pipeline's line has the wrong fields".into());
+        };
         let number = |field: &str| u32::from_str_radix(field, 16).map_err(|_| "a kept pipeline's line has a bad number".to_owned());
+        let boolean = |field: &str| match field {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("a kept pipeline's line has a bad boolean".to_owned()),
+        };
         let format = |field: &str| if field == "-" { Ok(None) } else { field.parse().map(|raw| Some(vk::Format::from_raw(raw))).map_err(|_| "a kept pipeline's line has a bad format".to_owned()) };
         let blend = if blend == "-" { None } else { Some(number(blend)?) };
-        let baked = Baked { blend, color_mask: number(mask)?, depth_only: depth_only == "1" };
+        let stencil = if stencil == "-" {
+            None
+        } else {
+            if stencil.len() != 14 {
+                return Err("a kept pipeline's line has a bad stencil".into());
+            }
+            let byte = |at: usize| u8::from_str_radix(&stencil[at..at + 2], 16).map_err(|_| "a kept pipeline's line has a bad stencil".to_owned());
+            Some(StencilState {
+                fail: i32::from(byte(0)?),
+                pass: i32::from(byte(2)?),
+                depth_fail: i32::from(byte(4)?),
+                compare: i32::from(byte(6)?),
+                reference: byte(8)?,
+                compare_mask: byte(10)?,
+                write_mask: byte(12)?,
+            })
+        };
+        if strides.len() != 128 {
+            return Err("a kept pipeline's line has bad strides".into());
+        }
+        let mut vertex_strides = [0u32; 16];
+        for (slot, stride) in vertex_strides.iter_mut().enumerate() {
+            *stride = u32::from_str_radix(&strides[slot * 8..slot * 8 + 8], 16).map_err(|_| "a kept pipeline's line has bad strides".to_owned())?;
+        }
+        let baked = Baked {
+            blend,
+            color_mask: number(mask)?,
+            depth_only: boolean(depth_only)?,
+            cull: u8::from_str_radix(cull, 16).map_err(|_| "a kept pipeline's line has a bad number".to_owned())?,
+            depth_test: boolean(depth_test)?,
+            depth_write: boolean(depth_write)?,
+            depth_compare: i32::from_str_radix(depth_compare, 16).map_err(|_| "a kept pipeline's line has a bad number".to_owned())?,
+            stencil,
+            strides: vertex_strides,
+        };
         let mut bytes = [0u8; 16];
         if key.len() != 32 {
             return Err("a kept pipeline's line has a bad key".into());
@@ -2248,7 +2307,32 @@ impl VkExec {
         let target_id = job.framebuffer.0;
         let target = self.targets.get(target_id).ok_or("no such framebuffer")?;
         let (pass, framebuffer, extent, color, depth) = (target.pass, target.framebuffer, target.extent, target.color, target.depth);
-        let baked = Baked { blend: job.blend.map(|(config, _)| config), color_mask: job.color_mask, depth_only: color.is_none() };
+        let cull = match &job.geometry {
+            Submit::Shaded { cull, .. } => *cull as u8,
+            Submit::Triangles { .. } => 0,
+        };
+        let depth_compare = job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]);
+        let stencil = job.stencil.map(|(test, op, writable)| StencilState {
+            fail: VK_STENCIL_OPS[(op & 7) as usize].as_raw(),
+            pass: VK_STENCIL_OPS[((op >> 8) & 7) as usize].as_raw(),
+            depth_fail: VK_STENCIL_OPS[((op >> 4) & 7) as usize].as_raw(),
+            compare: COMPARE_OPS[((test >> 4) & 7) as usize].as_raw(),
+            reference: ((test >> 16) & 0xFF) as u8,
+            compare_mask: ((test >> 24) & 0xFF) as u8,
+            write_mask: if writable { ((test >> 8) & 0xFF) as u8 } else { 0 },
+        });
+        let vertex_strides: [u32; 16] = std::array::from_fn(|slot| strides[slot] as u32);
+        let baked = Baked {
+            blend: job.blend.map(|(config, _)| config),
+            color_mask: job.color_mask,
+            depth_only: color.is_none(),
+            cull,
+            depth_test: job.depth.is_some(),
+            depth_write: job.depth_mask,
+            depth_compare: depth_compare.as_raw(),
+            stencil,
+            strides: vertex_strides,
+        };
         let pipeline = self.pipeline(job.program.0, baked, pass, key)?;
         let sampled = || job.bound.iter().map(|(texture, _)| texture.0).chain(job.cube.map(|(texture, _)| texture.0));
         if self.recorder.pass.is_some_and(|open| open != target_id) || sampled().any(|texture| Some(texture) == color || Some(texture) == depth) {
@@ -2264,7 +2348,6 @@ impl VkExec {
         }
         self.recorder.recorded += 1;
         let device = &self.device;
-        let dynamic = device.dynamic.as_ref().ok_or("no extended dynamic state")?;
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
@@ -2306,10 +2389,6 @@ impl VkExec {
             unsafe { device.device.cmd_clear_attachments(command, &[attachment], &[rect]) };
             self.clears.swap_remove(i);
         }
-        let cull = match &job.geometry {
-            Submit::Shaded { cull, .. } => *cull,
-            Submit::Triangles { .. } => 0,
-        };
         let [x, y, width, height] = job.scissor;
         let (x0, y0) = (x.max(0), y.max(0));
         let scissor = vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (width - (x0 - x)).max(0) as u32, height: (height - (y0 - y)).max(0) as u32 } };
@@ -2374,7 +2453,6 @@ impl VkExec {
                 count += 1;
             }
         }
-        let all = vk::StencilFaceFlags::FRONT_AND_BACK;
         unsafe {
             if self.recorder.pipeline != pipeline {
                 device.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -2393,42 +2471,6 @@ impl VkExec {
             if cache.constant != Some(constant_key) {
                 device.device.cmd_set_blend_constants(command, &constant);
                 cache.constant = Some(constant_key);
-            }
-            let depth_op = job.depth.and_then(|func| COMPARES.iter().position(|&f| f == func)).map_or(vk::CompareOp::ALWAYS, |i| COMPARE_OPS[i]);
-            let depth_key = (job.depth.is_some(), depth_op.as_raw(), job.depth_mask);
-            if cache.depth != Some(depth_key) {
-                dynamic.cmd_set_depth_test_enable(command, depth_key.0);
-                dynamic.cmd_set_depth_compare_op(command, depth_op);
-                dynamic.cmd_set_depth_write_enable(command, depth_key.2);
-                cache.depth = Some(depth_key);
-            }
-            match job.stencil {
-                Some(stencil @ (test, op, writable)) if cache.stencil != Some(stencil) => {
-                    dynamic.cmd_set_stencil_test_enable(command, true);
-                    dynamic.cmd_set_stencil_op(command, all, VK_STENCIL_OPS[(op & 7) as usize], VK_STENCIL_OPS[((op >> 8) & 7) as usize], VK_STENCIL_OPS[((op >> 4) & 7) as usize], COMPARE_OPS[((test >> 4) & 7) as usize]);
-                    device.device.cmd_set_stencil_reference(command, all, (test >> 16) & 0xFF);
-                    device.device.cmd_set_stencil_compare_mask(command, all, (test >> 24) & 0xFF);
-                    device.device.cmd_set_stencil_write_mask(command, all, if writable { (test >> 8) & 0xFF } else { 0 });
-                    (cache.stencil, cache.stencil_off) = (Some(stencil), false);
-                }
-                None if !cache.stencil_off => {
-                    dynamic.cmd_set_stencil_test_enable(command, false);
-                    dynamic.cmd_set_stencil_op(command, all, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS);
-                    device.device.cmd_set_stencil_reference(command, all, 0);
-                    device.device.cmd_set_stencil_compare_mask(command, all, 0);
-                    device.device.cmd_set_stencil_write_mask(command, all, 0);
-                    (cache.stencil, cache.stencil_off) = (None, true);
-                }
-                _ => {}
-            }
-            if cache.cull != Some(cull) {
-                dynamic.cmd_set_cull_mode(command, match cull & 3 {
-                    0 => vk::CullModeFlags::NONE,
-                    1 => vk::CullModeFlags::FRONT,
-                    _ => vk::CullModeFlags::BACK,
-                });
-                dynamic.cmd_set_front_face(command, if cull & 4 != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE });
-                cache.cull = Some(cull);
             }
             if device.pushes {
                 if let Submit::Shaded { uniforms, uniforms_hash, .. } = &job.geometry {
@@ -2458,7 +2500,7 @@ impl VkExec {
                 }
             }
             if first < slots {
-                dynamic.cmd_bind_vertex_buffers2(command, first as u32, &buffers[first..slots], &offsets[first..slots], None, Some(&strides[first..slots]));
+                device.device.cmd_bind_vertex_buffers(command, first as u32, &buffers[first..slots], &offsets[first..slots]);
             }
             match indexed {
                 None => {

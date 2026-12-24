@@ -23,7 +23,7 @@ pub(super) fn manifest_path() -> Option<std::path::PathBuf> {
 
 /// the pipelines a run made through Vulkan, kept beside the manifest for
 /// the next start to make before the game draws
-pub(super) const PIPELINES_HEADER: &str = "zakuro-vk-pipelines 1";
+pub(super) const PIPELINES_HEADER: &str = "zakuro-vk-pipelines 2";
 
 pub(super) fn pipelines_path() -> Option<std::path::PathBuf> {
     manifest_path().map(|path| path.with_file_name("pipelines.txt"))

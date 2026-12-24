@@ -92,7 +92,19 @@ impl Gles {
         // earlier versions: the list is kept with each program once
         let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
         // the pipelines an earlier run made through Vulkan, by their program's line
-        let pipelines = if vulkan() { pipelines_path().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| text.lines().next() == Some(PIPELINES_HEADER)) } else { None };
+        let pipelines = if vulkan() {
+            pipelines_path().and_then(|path| match std::fs::read_to_string(&path) {
+                Ok(text) if text.lines().next() == Some(PIPELINES_HEADER) => Some(text),
+                Ok(_) => {
+                    log::info!("{} is from another version, starting it over", path.display());
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
+                Err(_) => None,
+            })
+        } else {
+            None
+        };
         let mut by_line: HashMap<u64, Vec<&str>> = HashMap::new();
         for pipeline in pipelines.iter().flat_map(|text| text.lines().skip(1)) {
             if let Some(name) = pipeline.split_once('\t').and_then(|(_, name)| u64::from_str_radix(name, 16).ok()) {

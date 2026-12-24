@@ -8,9 +8,6 @@ fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
 pub(crate) struct Caps {
     pub(crate) d24s8: bool,
     pub(crate) push_descriptor: bool,
-    pub(crate) dynamic_state: bool,
-    pub(crate) dynamic_state2: bool,
-    pub(crate) dynamic_state3: bool,
     pub(crate) pipeline_library: bool,
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
@@ -55,7 +52,6 @@ pub(crate) struct Device {
     pub(crate) largest: u32,
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
-    pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// our PanVK's, a draw's lowest and highest index, so it reads none of
@@ -150,16 +146,12 @@ impl Device {
         let d24s8 = unsafe { instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT) }
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
-        let mut dynamic_features = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
         let mut clip_features = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
-        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut dynamic_features).push_next(&mut clip_features);
+        let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut clip_features);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
         let mut caps = Caps {
             d24s8,
             push_descriptor: has(ash::khr::push_descriptor::NAME),
-            dynamic_state: has(ash::ext::extended_dynamic_state::NAME) && dynamic_features.extended_dynamic_state == vk::TRUE,
-            dynamic_state2: has(ash::ext::extended_dynamic_state2::NAME),
-            dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
             pipeline_library: has(ash::ext::graphics_pipeline_library::NAME),
             fragment_stores: features.fragment_stores_and_atomics == vk::TRUE,
             logic_op: features.logic_op == vk::TRUE,
@@ -204,7 +196,6 @@ impl Device {
         let mut extensions = Vec::new();
         for (on, name) in [
             (caps.push_descriptor, ash::khr::push_descriptor::NAME),
-            (caps.dynamic_state, ash::ext::extended_dynamic_state::NAME),
             (caps.clip_control, ash::ext::depth_clip_control::NAME),
             (caps.share || caps.planes, ash::khr::external_memory_fd::NAME),
             (caps.planes, ash::ext::external_memory_dma_buf::NAME),
@@ -217,12 +208,8 @@ impl Device {
                 extensions.push(name.as_ptr());
             }
         }
-        let mut dynamic_on = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default().extended_dynamic_state(true);
         let mut clip_on = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&enabled);
-        if caps.dynamic_state {
-            info = info.push_next(&mut dynamic_on);
-        }
         if caps.clip_control {
             info = info.push_next(&mut clip_on);
         }
@@ -238,7 +225,6 @@ impl Device {
         };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = caps.push_descriptor.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
-        let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
         // SAFETY: the driver gives it with this signature
@@ -266,7 +252,6 @@ impl Device {
             largest,
             pool,
             push,
-            dynamic,
             memory_fd,
             semaphore_fd,
             index_range,
@@ -756,6 +741,45 @@ pub(crate) struct Baked {
     pub(crate) blend: Option<u32>,
     pub(crate) color_mask: u32,
     pub(crate) depth_only: bool,
+    /// cull mode in the low two bits, counter-clockwise front in bit 2
+    pub(crate) cull: u8,
+    pub(crate) depth_test: bool,
+    pub(crate) depth_write: bool,
+    /// raw vk::CompareOp
+    pub(crate) depth_compare: i32,
+    /// stencil test, ops, masks and reference, fixed in the pipeline
+    pub(crate) stencil: Option<StencilState>,
+    /// the stride of each vertex binding, in bytes
+    pub(crate) strides: [u32; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StencilState {
+    /// raw vk::StencilOp for front and back
+    pub(crate) fail: i32,
+    pub(crate) pass: i32,
+    pub(crate) depth_fail: i32,
+    /// raw vk::CompareOp
+    pub(crate) compare: i32,
+    pub(crate) reference: u8,
+    pub(crate) compare_mask: u8,
+    pub(crate) write_mask: u8,
+}
+
+impl Default for Baked {
+    fn default() -> Baked {
+        Baked {
+            blend: None,
+            color_mask: 0xF,
+            depth_only: false,
+            cull: 0,
+            depth_test: false,
+            depth_write: false,
+            depth_compare: vk::CompareOp::ALWAYS.as_raw(),
+            stencil: None,
+            strides: [0; 16],
+        }
+    }
 }
 
 pub(crate) const SAMPLERS: u32 = 16;
@@ -947,9 +971,6 @@ impl Device {
     }
 
     pub(crate) fn pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule, baked: Baked, inputs: (&[vk::VertexInputBindingDescription], &[vk::VertexInputAttributeDescription], [u8; 16])) -> Result<vk::Pipeline, String> {
-        if self.dynamic.is_none() {
-            return Err("the driver has no extended dynamic state".into());
-        }
         let kinds: Vec<u8> = inputs.2.iter().flat_map(|&kind| u32::from(kind).to_le_bytes()).collect();
         let entries: Vec<_> = (0..16).map(|slot| vk::SpecializationMapEntry::default().constant_id(slot).offset(slot * 4).size(4)).collect();
         let special = vk::SpecializationInfo::default().map_entries(if self.caps.scaled { &[] } else { &entries }).data(&kinds);
@@ -964,9 +985,29 @@ impl Device {
         if self.caps.clip_control {
             viewport = viewport.push_next(&mut clip);
         }
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let cull_mode = match baked.cull & 3 {
+            0 => vk::CullModeFlags::NONE,
+            1 => vk::CullModeFlags::FRONT,
+            _ => vk::CullModeFlags::BACK,
+        };
+        let front_face = if baked.cull & 4 != 0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE };
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).cull_mode(cull_mode).front_face(front_face);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+        let mut depth = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(baked.depth_test)
+            .depth_write_enable(baked.depth_write && baked.depth_test)
+            .depth_compare_op(vk::CompareOp::from_raw(baked.depth_compare));
+        if let Some(stencil) = baked.stencil {
+            let face = vk::StencilOpState::default()
+                .fail_op(vk::StencilOp::from_raw(stencil.fail))
+                .pass_op(vk::StencilOp::from_raw(stencil.pass))
+                .depth_fail_op(vk::StencilOp::from_raw(stencil.depth_fail))
+                .compare_op(vk::CompareOp::from_raw(stencil.compare))
+                .compare_mask(u32::from(stencil.compare_mask))
+                .write_mask(u32::from(stencil.write_mask))
+                .reference(u32::from(stencil.reference));
+            depth = depth.stencil_test_enable(true).front(face).back(face);
+        }
         let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(vk::BlendFactor::ONE);
         let equation = |raw: u32| EQUATIONS.get((raw & 7) as usize).copied().unwrap_or(vk::BlendOp::ADD);
         let mut attachment = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(baked.color_mask & 0xF));
@@ -982,22 +1023,8 @@ impl Device {
         }
         let attachments = [attachment];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments[..usize::from(!baked.depth_only)]);
-        let states = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::CULL_MODE_EXT,
-            vk::DynamicState::FRONT_FACE_EXT,
-            vk::DynamicState::DEPTH_TEST_ENABLE_EXT,
-            vk::DynamicState::DEPTH_WRITE_ENABLE_EXT,
-            vk::DynamicState::DEPTH_COMPARE_OP_EXT,
-            vk::DynamicState::STENCIL_TEST_ENABLE_EXT,
-            vk::DynamicState::STENCIL_OP_EXT,
-            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE_EXT,
-        ];
+        // only the states core Vulkan 1.0 lets a pipeline keep dynamic
+        let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
         let info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
