@@ -840,7 +840,12 @@ fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> vk::P
     let info = vk::PipelineCacheCreateInfo::default().initial_data(data.as_deref().unwrap_or(&[]));
     let empty = || unsafe { device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) };
     match unsafe { device.device.create_pipeline_cache(&info, None) } {
-        Ok(cache) => cache,
+        Ok(cache) => {
+            if let Some(path) = path.filter(|_| data.is_some()) {
+                log::info!("{} KiB of compiled pipelines loaded from {}", data.as_ref().map_or(0, Vec::len) >> 10, path.display());
+            }
+            cache
+        }
         Err(error) => {
             if data.is_some() {
                 log::warn!("the driver turned down the saved pipelines, {error}");
@@ -2007,7 +2012,12 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs], &baked.strides) };
+        let started = std::time::Instant::now();
         let pipeline = self.device.pipeline(self.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        let took = started.elapsed();
+        if took >= std::time::Duration::from_millis(100) {
+            log::info!("a slow pipeline: {} ms", took.as_millis());
+        }
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
@@ -2058,7 +2068,10 @@ impl VkExec {
         let part = path.with_extension("part");
         let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&part, &data)).and_then(|()| std::fs::rename(&part, &path));
         match written {
-            Ok(()) => self.cache_dirty = false,
+            Ok(()) => {
+                self.cache_dirty = false;
+                log::info!("{} KiB of compiled pipelines saved to {}", data.len() >> 10, path.display());
+            }
             Err(error) => {
                 log::warn!("could not write the pipelines to {}, {error}", path.display());
                 let _ = std::fs::remove_file(&part);
