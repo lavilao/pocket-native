@@ -336,6 +336,8 @@ impl Gles {
         PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
         if waiting.is_empty() {
             log::info!("{made} pipelines made before the game in {:.1} s", started.elapsed().as_secs_f64());
+            // the pipelines just made kept on disk, with the GPU idle
+            self.worker.run_keeping(|| vk(|vk| vk.save_pipelines(true)));
             // the compile threads' memory, freed, back to the system
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             // SAFETY: only lets go of free pages, from any thread

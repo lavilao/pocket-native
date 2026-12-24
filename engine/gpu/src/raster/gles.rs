@@ -6138,6 +6138,11 @@ impl Gles {
             }
             sim_present(&gl);
             #[cfg(feature = "vulkan")]
+            if vulkan() {
+                // the driver's pipelines saved once no new one came for a while
+                vk(|vk| vk.save_pipelines(false));
+            }
+            #[cfg(feature = "vulkan")]
             if !reads.is_empty() || late_done().is_some() {
                 if let Err(error) = vk(|vk| vk.send()) {
                     log::error!("Vulkan could not send its work, {error}");

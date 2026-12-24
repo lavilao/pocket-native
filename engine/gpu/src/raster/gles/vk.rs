@@ -345,7 +345,8 @@ pub(super) struct VkExec {
     /// the driver's compiled pipelines, kept on disk across starts
     cache: vk::PipelineCache,
     cache_path: Option<std::path::PathBuf>,
-    cache_saved: std::time::Instant,
+    /// when a pipeline was last made, before which the cache is not read
+    cache_new: std::time::Instant,
     cache_dirty: bool,
     vertices: VkRing,
     uniforms: VkRing,
@@ -826,10 +827,14 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
 }
 
 /// where the driver's compiled pipelines are kept, one file per device and
-/// driver version: the pipeline states change with this fork's format
+/// driver version: the pipeline states change with this fork's format. the
+/// last part changes the file when what is saved changes, leaving bad ones
+/// behind: a PowerVR cache read while its driver still compiles is not sound
+const CACHE_FORMAT: &str = "vk-cache 2";
+
 fn pipeline_cache_path(device: &Device) -> Option<std::path::PathBuf> {
     let uuids = format!("{:x?}{:x?}", device.uuids.0, device.uuids.1);
-    let key = fnv(&[&device.name, &device.driver, &uuids, PIPELINES_HEADER, env!("CARGO_PKG_VERSION")]);
+    let key = fnv(&[&device.name, &device.driver, &uuids, PIPELINES_HEADER, CACHE_FORMAT, env!("CARGO_PKG_VERSION")]);
     Some(programs::cache_dir()?.join("gles").join(format!("{key:016x}.vk-cache")))
 }
 
@@ -987,7 +992,7 @@ impl VkExec {
             kept_at: pipelines_path(),
             cache,
             cache_path,
-            cache_saved: std::time::Instant::now(),
+            cache_new: std::time::Instant::now(),
             cache_dirty: false,
             vertices,
             uniforms,
@@ -2041,20 +2046,25 @@ impl VkExec {
             }
         }
         self.cache_dirty = true;
-        self.save_pipelines(false);
+        self.cache_new = std::time::Instant::now();
         Ok(pipeline)
     }
 
-    /// the driver's compiled pipelines written out, at most every few
-    /// seconds so a new pipeline's hitch doesn't include the file
-    fn save_pipelines(&mut self, force: bool) {
+    /// the driver's compiled pipelines written out, once no pipeline was
+    /// made for a few seconds and the GPU is idle. reading a PowerVR cache
+    /// while its driver still compiles holds up the caller for many seconds,
+    /// and what it hands back then can be bad: only save when it settled
+    pub(super) fn save_pipelines(&mut self, force: bool) {
         if !self.cache_dirty || self.cache == vk::PipelineCache::null() {
             return;
         }
-        if !force && self.cache_saved.elapsed() < std::time::Duration::from_secs(5) {
+        if !force && self.cache_new.elapsed() < std::time::Duration::from_secs(5) {
             return;
         }
-        self.cache_saved = std::time::Instant::now();
+        if let Err(error) = unsafe { self.device.device.device_wait_idle() } {
+            log::warn!("could not wait for the GPU to save the pipelines, {error}");
+            return;
+        }
         let Some(path) = self.cache_path.clone() else { return };
         let data = match unsafe { self.device.device.get_pipeline_cache_data(self.cache) } {
             Ok(data) if !data.is_empty() => data,
@@ -2169,7 +2179,8 @@ impl VkExec {
         let (device, layout) = (&self.device, &self.layout);
         let (next, made) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
         // a pipeline cache is not safe to use from two threads at once: one
-        // each, merged into the device's once they are done
+        // each, let go of once they are done, not merged (PowerVR's cache is
+        // fragile, and these states are not the game's own)
         let caches: Vec<vk::PipelineCache> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..warmers().min(stages.len()) {
@@ -2197,12 +2208,6 @@ impl VkExec {
             handles.into_iter().filter_map(|handle| handle.join().ok().flatten()).collect()
         });
         for cache in caches {
-            if self.cache != vk::PipelineCache::null() {
-                match unsafe { self.device.device.merge_pipeline_caches(self.cache, &[cache]) } {
-                    Ok(()) => self.cache_dirty = true,
-                    Err(error) => log::warn!("could not keep the pipelines made before the game, {error}"),
-                }
-            }
             unsafe { self.device.device.destroy_pipeline_cache(cache, None) };
         }
         programs.iter().for_each(|&program| self.delete_program(program));
