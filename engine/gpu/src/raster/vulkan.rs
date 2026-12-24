@@ -894,14 +894,14 @@ impl Device {
         }
     }
 
-    pub(crate) fn compute_pipeline(&self, layout: &Layout, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+    pub(crate) fn compute_pipeline(&self, cache: vk::PipelineCache, layout: &Layout, module: vk::ShaderModule) -> Result<vk::Pipeline, String> {
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout.pipeline);
-        unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a compute pipeline")(error))
+        unsafe { self.device.create_compute_pipelines(cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a compute pipeline")(error))
     }
 
     /// a triangle over the whole target, no state but the viewport and scissor.
-    pub(crate) fn paint_pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule) -> Result<vk::Pipeline, String> {
+    pub(crate) fn paint_pipeline(&self, cache: vk::PipelineCache, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule) -> Result<vk::Pipeline, String> {
         let stages = [(vk::ShaderStageFlags::VERTEX, vertex), (vk::ShaderStageFlags::FRAGMENT, fragment)].map(|(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"));
         let input = vk::PipelineVertexInputStateCreateInfo::default();
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -924,7 +924,7 @@ impl Device {
             .dynamic_state(&dynamic)
             .layout(layout.pipeline)
             .render_pass(pass);
-        unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
+        unsafe { self.device.create_graphics_pipelines(cache, &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a pipeline")(error))
     }
 
     pub(crate) fn pass(&self, color: Option<vk::Format>, depth: Option<vk::Format>) -> Result<vk::RenderPass, String> {

@@ -342,6 +342,11 @@ pub(super) struct VkExec {
     /// and the file they go in
     kept: rustc_hash::FxHashSet<u64>,
     kept_at: Option<std::path::PathBuf>,
+    /// the driver's compiled pipelines, kept on disk across starts
+    cache: vk::PipelineCache,
+    cache_path: Option<std::path::PathBuf>,
+    cache_saved: std::time::Instant,
+    cache_dirty: bool,
     vertices: VkRing,
     uniforms: VkRing,
     shading: VkRing,
@@ -820,6 +825,37 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
     }
 }
 
+/// where the driver's compiled pipelines are kept, one file per device and
+/// driver version: the pipeline states change with this fork's format
+fn pipeline_cache_path(device: &Device) -> Option<std::path::PathBuf> {
+    let uuids = format!("{:x?}{:x?}", device.uuids.0, device.uuids.1);
+    let key = fnv(&[&device.name, &device.driver, &uuids, PIPELINES_HEADER, env!("CARGO_PKG_VERSION")]);
+    Some(programs::cache_dir()?.join("gles").join(format!("{key:016x}.vk-cache")))
+}
+
+/// the driver's pipeline cache with what an earlier run kept in it; empty
+/// where there is none or the driver turns it down.
+fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> vk::PipelineCache {
+    let data = path.and_then(|path| std::fs::read(path).ok()).filter(|data| data.len() > 16 && data.len() % 4 == 0);
+    let info = vk::PipelineCacheCreateInfo::default().initial_data(data.as_deref().unwrap_or(&[]));
+    let empty = || unsafe { device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) };
+    match unsafe { device.device.create_pipeline_cache(&info, None) } {
+        Ok(cache) => cache,
+        Err(error) => {
+            if data.is_some() {
+                log::warn!("the driver turned down the saved pipelines, {error}");
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            empty().unwrap_or_else(|error| {
+                log::warn!("could not make a pipeline cache, {error}");
+                vk::PipelineCache::null()
+            })
+        }
+    }
+}
+
 /// the threads that make pipelines before the game, two cores left over
 pub(super) fn warmers() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 6))
@@ -904,6 +940,8 @@ fn shaded_input(key: &[u8], strides: &[u32; 16]) -> (Vec<vk::VertexInputBindingD
 impl VkExec {
     pub(super) fn new() -> Result<VkExec, String> {
         let device = Device::new()?;
+        let cache_path = pipeline_cache_path(&device);
+        let cache = load_pipeline_cache(&device, cache_path.as_deref());
         let limits = unsafe { device.instance.get_physical_device_properties(device.physical) }.limits;
         let uniform_align = limits.min_uniform_buffer_offset_alignment.max(16) as usize;
         let storage_align = limits.min_storage_buffer_offset_alignment.max(16) as usize;
@@ -942,6 +980,10 @@ impl VkExec {
             held_sources: Vec::new(),
             kept: Default::default(),
             kept_at: pipelines_path(),
+            cache,
+            cache_path,
+            cache_saved: std::time::Instant::now(),
+            cache_dirty: false,
             vertices,
             uniforms,
             shading,
@@ -1283,8 +1325,11 @@ impl VkExec {
         }
         let (glsl, constants) = vulkan_compute(source);
         let module = self.device.module(&vulkan::spirv(naga::ShaderStage::Compute, &glsl)?)?;
-        let pipeline = match self.device.compute_pipeline(self.compute_layout.as_ref().expect("made above"), module) {
-            Ok(pipeline) => pipeline,
+        let pipeline = match self.device.compute_pipeline(self.cache, self.compute_layout.as_ref().expect("made above"), module) {
+            Ok(pipeline) => {
+                self.cache_dirty = true;
+                pipeline
+            }
             Err(error) => {
                 unsafe { self.device.device.destroy_shader_module(module, None) };
                 return Err(error);
@@ -1316,7 +1361,9 @@ impl VkExec {
         let (glsl, constants) = vulkan_compute(source);
         let fragment = self.device.module(&vulkan::spirv(naga::ShaderStage::Fragment, &glsl)?)?;
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
-        Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass, vertex, fragment)?, constants })
+        let pipeline = self.device.paint_pipeline(self.cache, layout, pass, vertex, fragment)?;
+        self.cache_dirty = true;
+        Ok(Paint { fragment, pipeline, constants })
     }
 
     /// the display transfer shader with what does not change within one
@@ -1960,7 +2007,7 @@ impl VkExec {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs], &baked.strides) };
-        let pipeline = self.device.pipeline(vk::PipelineCache::null(), &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        let pipeline = self.device.pipeline(self.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
         program.pipelines.insert((baked, pass, key), pipeline);
         if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
             let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
@@ -1983,7 +2030,41 @@ impl VkExec {
                 keep_pipeline(path, &line);
             }
         }
+        self.cache_dirty = true;
+        self.save_pipelines(false);
         Ok(pipeline)
+    }
+
+    /// the driver's compiled pipelines written out, at most every few
+    /// seconds so a new pipeline's hitch doesn't include the file
+    fn save_pipelines(&mut self, force: bool) {
+        if !self.cache_dirty || self.cache == vk::PipelineCache::null() {
+            return;
+        }
+        if !force && self.cache_saved.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        self.cache_saved = std::time::Instant::now();
+        let Some(path) = self.cache_path.clone() else { return };
+        let data = match unsafe { self.device.device.get_pipeline_cache_data(self.cache) } {
+            Ok(data) if !data.is_empty() => data,
+            Ok(_) => return,
+            Err(error) => {
+                log::warn!("could not read the pipelines to save, {error}");
+                self.cache_path = None;
+                return;
+            }
+        };
+        let part = path.with_extension("part");
+        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&part, &data)).and_then(|()| std::fs::rename(&part, &path));
+        match written {
+            Ok(()) => self.cache_dirty = false,
+            Err(error) => {
+                log::warn!("could not write the pipelines to {}, {error}", path.display());
+                let _ = std::fs::remove_file(&part);
+                self.cache_path = None;
+            }
+        }
     }
 
     /// a draw, held back while a pass into another target is open that it has
@@ -2072,13 +2153,21 @@ impl VkExec {
     pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
         let pass = self.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
         let stages: Vec<_> = programs.iter().filter_map(|program| self.programs.get(program.0)).map(|program| (program.vertex, program.fragment, program.inputs)).collect();
-        // a cache of their own, the shaders in the driver's memory gone with it
-        let cache = unsafe { self.device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.map_err(|error| format!("could not make a pipeline cache, {error}"))?;
         let (device, layout) = (&self.device, &self.layout);
         let (next, made) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
-        std::thread::scope(|scope| {
+        // a pipeline cache is not safe to use from two threads at once: one
+        // each, merged into the device's once they are done
+        let caches: Vec<vk::PipelineCache> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
             for _ in 0..warmers().min(stages.len()) {
-                scope.spawn(|| {
+                handles.push(scope.spawn(|| -> Option<vk::PipelineCache> {
+                    let cache = match unsafe { device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) } {
+                        Ok(cache) => cache,
+                        Err(error) => {
+                            log::warn!("could not make a pipeline cache before the game, {error}");
+                            return None;
+                        }
+                    };
                     while let Some(&(vertex, fragment, inputs)) = stages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let (bindings, attributes) = shaded_input(&[0x34; 16][..inputs], &[0; 16]);
                         match device.pipeline(cache, layout, pass, vertex, fragment, Baked::default(), (&bindings, &attributes, [0x34; 16])) {
@@ -2089,10 +2178,20 @@ impl VkExec {
                             Err(error) => log::warn!("could not make a pipeline before the game, {error}"),
                         }
                     }
-                });
+                    Some(cache)
+                }));
             }
+            handles.into_iter().filter_map(|handle| handle.join().ok().flatten()).collect()
         });
-        unsafe { self.device.device.destroy_pipeline_cache(cache, None) };
+        for cache in caches {
+            if self.cache != vk::PipelineCache::null() {
+                match unsafe { self.device.device.merge_pipeline_caches(self.cache, &[cache]) } {
+                    Ok(()) => self.cache_dirty = true,
+                    Err(error) => log::warn!("could not keep the pipelines made before the game, {error}"),
+                }
+            }
+            unsafe { self.device.device.destroy_pipeline_cache(cache, None) };
+        }
         programs.iter().for_each(|&program| self.delete_program(program));
         Ok(made.into_inner())
     }
@@ -2546,6 +2645,7 @@ impl VkExec {
 
 impl Drop for VkExec {
     fn drop(&mut self) {
+        self.save_pipelines(true);
         let device = &self.device;
         unsafe {
             let _ = device.device.device_wait_idle();
@@ -2589,6 +2689,9 @@ impl Drop for VkExec {
             device.device.destroy_command_pool(self.recorder.pool, None);
             device.device.destroy_pipeline_layout(self.layout.pipeline, None);
             device.device.destroy_descriptor_set_layout(self.layout.set, None);
+            if self.cache != vk::PipelineCache::null() {
+                device.device.destroy_pipeline_cache(self.cache, None);
+            }
         }
         for (image, ready, done) in self.shared.iter_mut().filter_map(Option::take) {
             // SAFETY: the device is idle above
