@@ -766,6 +766,18 @@ void shadow_write(uint light) {
 #endif
 
 void main() {
+#if WITH_GAS
+    // GAS is not emulated yet. Transparent output, not discard or the
+    // regular combiners, keeps MH4U's blur mask from covering the screen.
+    // Compatibility fallback, as in Azahar #1525 / #2165; not full GAS.
+    if (((DYNAMIC != 0u ? misc.x : UPDATE) & 7u) == 7u) {
+        out_color = vec4(0.0);
+#ifdef WRITES_DEPTH
+        gl_FragDepth = fragment_depth();
+#endif
+        return;
+    }
+#endif
     vec4 primary = clamp(in_color, 0.0, 1.0);
 
     // the units the configuration turns on, unit 2 can read coordinate

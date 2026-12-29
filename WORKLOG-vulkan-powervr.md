@@ -96,6 +96,27 @@ Keep the same title, driver switches and route for comparisons. Archive
 shader caches or use `device.sh fresh`. A successful install or a 100% menu
 speed sample does not validate scene transitions or on-device game compilation.
 
+## MH4U cutscene blur: GAS compatibility fallback (2026-12-29)
+
+The user reports blur throughout in-game cutscenes with both GLES and Vulkan.
+The archived MH4U manifest (`0004000000126300`) contains a GAS-mode shader
+(mode 7 in register `0x0E0`). The frontend leaves `slider_3d` at its default
+zero; the logs do not identify a stereoscopic-mode change or a shader error.
+
+Following the behavior described in Azahar PRs
+[#1525](https://github.com/azahar-emu/azahar/pull/1525) and
+[#2165](https://github.com/azahar-emu/azahar/pull/2165), the shared fragment
+shader now outputs transparent black and returns for GAS, rather than running
+the ordinary texture combiners. It defines fragment depth on that path when
+required. This is not full GAS emulation: smoke/steam effects may be absent.
+Normal fog (mode 5), non-GAS alpha testing and automatic inline alpha remain.
+Source-based cache keys change naturally; no cache deletion is required.
+
+CI checks specialized and generic shaders, fog/GAS/off modes and depth-output
+variants, including Vulkan SPIR-V translation with inline alpha applied.
+Visual confirmation of the cooking/monster-introduction scene on both backends
+is still pending. Do not call the blur fixed on the strength of a build alone.
+
 ## Historical verification (`f680fde`)
 
 - Tested on Redmi 9A with CI 32-bit build of `f680fde` (`pocket-native-32bit.apk`) without any `env.txt` overrides.

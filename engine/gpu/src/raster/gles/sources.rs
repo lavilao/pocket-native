@@ -819,6 +819,37 @@ fn inline_alpha_keeps_the_comparison_and_dynamic_test() {
     assert_eq!(shader, original);
 }
 
+#[test]
+fn gas_fallback_is_transparent_and_keeps_inline_alpha() {
+    let mut constants = [0u32; FRAGMENT_CONSTANTS];
+    constants[27] = 0x61;
+    for mode in [0, 5, 7] {
+        constants[24] = mode;
+        for dynamic in [false, true] {
+            constants[29] = u32::from(dynamic);
+            for depth in [false, true] {
+                let mut source = fragment_source(&constants, depth, &[]);
+                assert!(source.contains(&format!("#define WITH_GAS {}", u8::from(dynamic || mode == 7))));
+                assert!(source.contains(&format!("#define WITH_FOG {}", u8::from(dynamic || mode == 5))));
+                let gas = source.split_once("#if WITH_GAS\n").unwrap().1.split_once("    vec4 primary =").unwrap().0;
+                assert!(gas.contains("((DYNAMIC != 0u ? misc.x : UPDATE) & 7u) == 7u"));
+                assert!(gas.contains("out_color = vec4(0.0);"));
+                assert!(gas.contains("gl_FragDepth = fragment_depth();"));
+                assert!(gas.contains("return;"));
+                assert!(!gas.contains("discard;"));
+                powervr_fragment_probe_source(&mut source, "discard-inline", &constants);
+                if !dynamic {
+                    assert!(source.contains("if (!(color.a > reference.x))"));
+                }
+                assert!(source.contains("out_color = vec4(0.0);"));
+                #[cfg(feature = "vulkan")]
+                vulkan::spirv(naga::ShaderStage::Fragment, &vulkan_glsl(&source))
+                    .unwrap_or_else(|error| panic!("GAS fallback mode={mode} dynamic={dynamic} depth={depth}: {error}"));
+            }
+        }
+    }
+}
+
 fn powervr_texture_mode() -> &'static str {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
@@ -859,6 +890,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         ("BORDER", dynamic || (0..3).any(|n| config & 1 << n != 0 && config & 0x10_0000 << n == 0)),
         ("APART", dynamic || config & 0x700_0000 != 0),
         ("FOG", dynamic || constants[24] & 7 == 5),
+        ("GAS", dynamic || constants[24] & 7 == 7),
         ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
         ("CUBE", !dynamic && config & CUBE != 0),
         ("SHADOW", !dynamic && config & SHADOW != 0),

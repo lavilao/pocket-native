@@ -41,7 +41,7 @@ jobs:
       - name: Test ARMv7 admission, inline alpha and PowerVR pipeline keys on the host
         run: |
           cargo test --locked -p recomp3ds --lib armv7_builds_on_budget_phones
-          cargo test --locked -p zakuro-gpu --features gles,vulkan --lib -- inactive_state_does_not_multiply_pipelines powervr_title_rules_follow_the_save_layout inline_alpha_keeps_the_comparison_and_dynamic_test pipeline_diagnostics_preserve_recipes_and_ignore_manifest_aliases
+          cargo test --locked -p zakuro-gpu --features gles,vulkan --lib -- inactive_state_does_not_multiply_pipelines powervr_title_rules_follow_the_save_layout inline_alpha_keeps_the_comparison_and_dynamic_test gas_fallback_is_transparent_and_keeps_inline_alpha pipeline_diagnostics_preserve_recipes_and_ignore_manifest_aliases
           python3 scripts/android/test_pipeline_report.py
       - name: Use NDK r27c for LLVM 18 and ARMv7
         run: |
