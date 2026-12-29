@@ -497,6 +497,10 @@ fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
         let mut command = program(ld);
         command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
+        // ARMv7 division helpers from the NDK, after the objects that use them.
+        if let Some(runtime) = std::env::var_os("RECOMP_LIBS").filter(|path| !path.is_empty()) {
+            command.arg(runtime);
+        }
         return command;
     }
     let compiler = compiler();

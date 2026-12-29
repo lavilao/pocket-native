@@ -419,7 +419,19 @@ public final class Builder extends Service {
 
     /** the compiler the app came with, unpacked and checked the first time. */
     private File toolchain() throws IOException, ErrnoException {
-        File dir = new File(getFilesDir(), "llvm-" + LLVM);
+        boolean armv7 = !android.os.Process.is64Bit();
+        String archive = "llvm-" + LLVM + (armv7 ? "-android-armv7" : "-android") + ".tar.zst";
+        String expected = LLVM_SHA256;
+        if (armv7) {
+            // Built alongside the APK; the signed assets carry its digest.
+            try (java.io.DataInputStream in = new java.io.DataInputStream(getAssets().open(archive + ".sha256"))) {
+                byte[] hash = new byte[64];
+                in.readFully(hash);
+                expected = new String(hash, java.nio.charset.StandardCharsets.US_ASCII);
+                if (!expected.matches("[0-9a-f]{64}")) throw new IOException("Invalid ARMv7 compiler checksum");
+            }
+        }
+        File dir = new File(getFilesDir(), "llvm-" + LLVM + (armv7 ? "-armv7-" + expected : ""));
         if (new File(dir, "bin/llvm").isFile()) {
             return dir;
         }
@@ -438,7 +450,7 @@ public final class Builder extends Service {
         }
         InputStream source;
         try {
-            source = getAssets().open("llvm-" + LLVM + "-android.tar.zst");
+            source = getAssets().open(archive);
         } catch (IOException error) {
             throw new IOException("this app was built without the C compiler, so it can't build games");
         }
@@ -454,7 +466,7 @@ public final class Builder extends Service {
         for (byte b : digest.digest()) {
             hex.append(String.format("%02x", b));
         }
-        if (!hex.toString().equals(LLVM_SHA256)) {
+        if (!hex.toString().equals(expected)) {
             packed.delete();
             throw new IOException("the compiler packed in this app isn't the one it expects");
         }

@@ -1,16 +1,16 @@
 #!/bin/bash
-# kit/build-llvm.sh <out dir> [android] [wasi]: the C compiler for building
+# kit/build-llvm.sh <out dir> [android] [android32] [wasi]: the C compiler for building
 # games where neither zig nor a container runs, on a phone and in a web
-# page. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, AArch64 their
+# page. LLVM 18.1.8's clang and lld, the LLVM zig 0.13 has, AArch64 (ARM for android32) their
 # only target, as one program, llvm, that is clang, ld.lld or llvm-objcopy
 # by the name it runs under. Android's runs through the system's loader,
 # which runs a program an app downloaded when the app itself can't; the
 # page's is llvm.wasm. Needs cmake, ninja and a C++ compiler. LLVM's source
 # and wasi-sdk are downloaded once into the out dir and checked, the NDK
-# comes from the Android build image. Leaves llvm-18.1.8-android.zip,
+# comes from the Android build image. Leaves llvm-18.1.8-android[-armv7].tar.zst,
 # whose SHA-256 Builder.java checks, and llvm-18.1.8-wasi.zip in the out dir.
 set -euo pipefail
-out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [wasi]}")"
+out="$(realpath -m "${1:?usage: kit/build-llvm.sh <out dir> [android] [android32] [wasi]}")"
 shift
 [ $# -gt 0 ] || set -- android wasi-fast
 # wasi-fast, the page's compiler: Release with WebAssembly SIMD, 15% faster
@@ -63,6 +63,9 @@ pack() {
     local dir="$out/llvm-$1"
     rm -rf "$dir" && mkdir -p "$dir/bin" "$dir/include"
     cp "$2" "$dir/bin/$3"
+    if [ -n "${4:-}" ]; then
+        mkdir -p "$dir/lib" && cp "$4" "$dir/lib/"
+    fi
     for header in stdint.h stddef.h __stddef_*.h stdbool.h stdarg.h __stdarg_*.h float.h limits.h stdalign.h; do
         cp "$out/build-host/lib/clang/18/include/"$header "$dir/include/"
     done
@@ -70,20 +73,25 @@ pack() {
     # the app's in zstd, a third smaller than a zip, the page's a zip
     local packed="$out/llvm-$version-$1.zip"
     rm -f "$packed"
-    if [ "$1" = android ]; then
+    if [[ "$1" = android* ]]; then
         packed="$out/llvm-$version-$1.tar.zst"
         rm -f "$packed"
-        tar -C "$dir" --sort=name --owner=0 --group=0 --numeric-owner --mode=a+rX,u+w,go-w --mtime=@0 --format=ustar -cf - . | zstd -q --ultra -22 --long=27 -o "$packed"
+        # Limit the phone decoder's history to 16 MiB on ARMv7. Keep the
+        # ARM64 pack byte-for-byte compatible with Builder's pinned hash.
+        local window=27
+        if [ "$1" = android-armv7 ]; then window=24; fi
+        tar -C "$dir" --sort=name --owner=0 --group=0 --numeric-owner --mode=a+rX,u+w,go-w --mtime=@0 --format=ustar -cf - . | zstd -q --ultra -22 --long="$window" -o "$packed"
     else
         (cd "$dir" && zip -qr -9 "$packed" .)
     fi
     ls -l "$dir/bin/$3" "$packed"
     sha256sum "$packed"
+    if [ "$1" = android-armv7 ]; then sha256sum "$packed" | cut -c1-64 > "$packed.sha256"; fi
 }
 
 for target in "$@"; do
     case $target in
-    android)
+    android | android32)
         ndk=${ANDROID_NDK:-$out/ndk}
         if [ ! -d "$ndk" ]; then
             engine=$(command -v podman || command -v docker)
@@ -92,6 +100,27 @@ for target in "$@"; do
             box=$("$engine" create "$image")
             "$engine" cp "$box:/opt/ndk" "$ndk.part" && "$engine" rm "$box" >/dev/null && mv "$ndk.part" "$ndk"
         fi
+        ;;
+    esac
+    case $target in
+    android32)
+        # the same compiler for a 32-bit phone, which runs only armv7 code:
+        # built for armv7, its one target ARM, no LTO, which linking a 32-bit
+        # LLVM is the first thing to run out of memory on, and tuned for the
+        # A53s such a phone has
+        cmake -B "$out/build-android-armv7" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=armv7a-linux-androideabi \
+            -DLLVM_TARGETS_TO_BUILD=ARM -DLLVM_DEFAULT_TARGET_TRIPLE=armv7a-linux-androideabi29 \
+            -DLLVM_ENABLE_LTO=OFF -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS=-mtune=cortex-a53 -DCMAKE_CXX_FLAGS=-mtune=cortex-a53 >/dev/null
+        ninja -C "$out/build-android-armv7" -j "$jobs" llvm-driver
+        "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -o "$out/build-android-armv7/llvm.stripped" "$out/build-android-armv7/bin/llvm"
+        # armv7 has no division instruction, so the code calls compiler-rt's,
+        # which the NDK has built for it; aarch64 needs none of it
+        builtins=$(ls "$ndk"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/libclang_rt.builtins-arm-android.a 2>/dev/null | head -1 || true)
+        [ -n "$builtins" ] || { echo "missing ARM compiler-rt in $ndk" >&2; exit 1; }
+        pack android-armv7 "$out/build-android-armv7/llvm.stripped" llvm "$builtins"
+        ;;
+    android)
         # Android 11, as the app, its C++ library inside the program; ThinLTO,
         # and tuned for the big cores a phone needs to build at all, still
         # running on any ARMv8, as an allowed Exynos 9810's M3 is

@@ -12,6 +12,7 @@ if [ "$abi" = armeabi-v7a ]; then
     "$NDK_BIN/llvm-strip" -o /work/libpocketnative.so "$CARGO_TARGET_DIR/armv7-linux-androideabi/release/libpocketnative.so"
     rm -rf /work/assets && mkdir -p /work/assets
     cp -r titles /work/assets/
+    cp /work/llvm-*-android-armv7.tar.zst{,.sha256} /work/assets/
     python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native-android armv7-linux-androideabi >/dev/null
     cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
     label="Pocket Native"

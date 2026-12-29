@@ -35,7 +35,14 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
     "$engine" build -f "$repo/scripts/android/Containerfile" -t "$image" "$repo/scripts/android"
 fi
 mkdir -p "$out/.work-android"
+llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/android/app/java/io/github/pocketnative/Builder.java")
 if [ "$abi" = armeabi-v7a ]; then
+    pack="llvm-$llvm-android-armv7.tar.zst"
+    src="${LLVM_PACK32:-$repo/toolchain/$pack}"
+    [ -f "$src" ] && [ -f "$src.sha256" ] || { echo "Run bash kit/build-llvm.sh toolchain android32 first, or set LLVM_PACK32 to the pack with its .sha256"; exit 2; }
+    [ "$(sha256sum "$src" | cut -c1-64)" = "$(head -c64 "$src.sha256")" ] || { echo "wrong ARMv7 compiler checksum"; exit 2; }
+    cp "$src" "$out/.work-android/$pack"
+    cp "$src.sha256" "$out/.work-android/$pack.sha256"
     user=(--user "$(id -u):$(id -g)")
     [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
     mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")
@@ -51,7 +58,6 @@ if [ "$abi" = armeabi-v7a ]; then
     echo "== $out/$(basename "${args[0]}")"
     exit 0
 fi
-llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/android/app/java/io/github/pocketnative/Builder.java")
 sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/android/app/java/io/github/pocketnative/Builder.java")
 [ -n "${LLVM_PACK:-}" ] && [ -f "$LLVM_PACK" ] || { echo "LLVM_PACK names llvm-$llvm-android.tar.zst, which kit/build-llvm.sh android makes"; exit 2; }
 [ "$(sha256sum "$LLVM_PACK" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_PACK isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }

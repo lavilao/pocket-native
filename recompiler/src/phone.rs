@@ -134,9 +134,31 @@ pub fn judge(cpuinfo: &str, meminfo: &str) -> Verdict {
     Verdict { tier, why, jobs, cores: format!("{big} fast cores, {little} slow, {gb:.1} GB") }
 }
 
+/// The fork's ARMv7 builder trades build time for a smaller working set.
+/// Keep upstream's resource limits on ARM64 and never offer translated x86.
+pub fn judge_builder(cpuinfo: &str, meminfo: &str, armv7: bool) -> Verdict {
+    let mut verdict = judge(cpuinfo, meminfo);
+    if armv7 && !cpuinfo.contains("vendor_id") {
+        verdict.jobs = 1;
+        verdict.tier = Tier::Warned;
+        verdict.why = "32-bit builds run one file at a time. Large games may take hours or run out of memory".into();
+    }
+    verdict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armv7_builds_on_budget_phones() {
+        let a53 = cpus(&[(0x41, 0xd03); 8]);
+        let ram = memory(18);
+        let phone = judge_builder(&a53, &ram, true);
+        assert_eq!((phone.tier, phone.jobs), (Tier::Warned, 1));
+        assert_eq!(judge_builder(&a53, &ram, false).tier, Tier::Blocked);
+        assert_eq!(judge_builder("vendor_id: GenuineIntel", &ram, true).tier, Tier::Blocked);
+    }
 
     fn cpus(parts: &[(u32, u32)]) -> String {
         parts.iter().enumerate().map(|(i, (implementer, part))| format!("processor\t: {i}\nCPU implementer\t: {implementer:#x}\nCPU part\t: {part:#x}\n\n")).collect()
