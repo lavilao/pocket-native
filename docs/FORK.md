@@ -136,6 +136,22 @@ do not delete an item because upstream moved or replaced its implementation.
   action still needs verification), and Mii Maker `CFL_Res.dat` discovery
   from app files and Download. Check shared font relocation and glyphs.
 
+### ARMv7 compiler release
+
+`build-llvm-armv7.yml` publishes a GitHub prerelease on `master`, keyed by
+NDK r27c and the hash of `kit/build-llvm.sh` and `kit/llvm/*.patch`. The
+32-bit workflow calls it before packaging. An existing release skips the
+compiler build, even if Actions evicts its caches. A missing release reuses
+an exact compiler cache or builds from source. To prepare a missing release
+manually, run **ARMv7 LLVM release** on `master`. Never replace a published
+archive in place; change the compiler inputs to create a new revision.
+
+The APK job downloads the matching archive and verifies its SHA-256 sidecar.
+Pull requests and other branches only consume published compilers; a change
+to compiler inputs needs its release on `master` before that APK can build.
+For the initial migration only, **CI 32-bit** accepts `wait_for_run` to wait
+for an older run to finish saving its compiler cache. Normally leave it blank.
+
 ### ARMv7 build and two-launch test
 
 From the repo root, with NDK r27c (`ANDROID_NDK`), CMake, Ninja, a host C++

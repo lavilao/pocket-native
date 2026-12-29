@@ -1,0 +1,73 @@
+name: ARMv7 LLVM release
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      wait_for_run:
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    concurrency: armv7-llvm-publisher
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check for this compiler revision
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: llvm-armv7-r27c-${{ hashFiles('kit/build-llvm.sh', 'kit/llvm/*.patch') }}
+        run: |
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" >/dev/null 2>error; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          elif ! grep -qi 'release not found' error; then
+            cat error >&2
+            exit 1
+          fi
+      - name: Wait for an existing compiler build before importing its cache
+        if: steps.release.outputs.exists != 'true' && inputs.wait_for_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.wait_for_run }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh run watch "$RUN" --interval 60 > /dev/null
+      - uses: actions/cache/restore@v4
+        if: steps.release.outputs.exists != 'true'
+        id: compiler
+        with:
+          path: toolchain/llvm-*-android-armv7.tar.zst*
+          key: armv7-r27c-${{ hashFiles('kit/build-llvm.sh', 'kit/llvm/*.patch') }}
+      - name: Use NDK r27c for LLVM 18 and ARMv7
+        if: steps.release.outputs.exists != 'true' && steps.compiler.outputs.cache-hit != 'true'
+        run: |
+          curl -fSL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o ndk.zip
+          echo "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc  ndk.zip" | sha256sum -c -
+          unzip -q ndk.zip && rm ndk.zip
+          echo "ANDROID_NDK=$PWD/android-ndk-r27c" >> "$GITHUB_ENV"
+      - name: Build the on-device ARMv7 compiler
+        if: steps.release.outputs.exists != 'true' && steps.compiler.outputs.cache-hit != 'true'
+        run: JOBS="$(nproc)" bash kit/build-llvm.sh toolchain android32
+      - name: Publish compiler and checksum without replacing the latest app release
+        if: steps.release.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          cd toolchain
+          file=llvm-18.1.8-android-armv7.tar.zst
+          printf '%s  %s\n' "$(<"$file.sha256")" "$file" | sha256sum -c -
+          zstd -t "$file"
+          gh release create "$TAG" "$file" "$file.sha256" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "LLVM 18.1.8 ARMv7 (${TAG:16:12})" \
+            --notes "On-device compiler for Pocket Native, NDK r27c. Source: $GITHUB_SHA."

@@ -5,11 +5,30 @@ name: CI 32-bit
 
 on:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      wait_for_run:
+        description: Optional existing LLVM build run ID to reuse during migration
+        type: string
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
+  compiler:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/build-llvm-armv7.yml
+    with:
+      wait_for_run: ${{ inputs.wait_for_run || '' }}
   android-armv7:
+    needs: compiler
+    if: ${{ !cancelled() && (needs.compiler.result == 'success' || needs.compiler.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -29,19 +48,17 @@ jobs:
           echo "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc  ndk.zip" | sha256sum -c -
           unzip -q ndk.zip && rm ndk.zip
           echo "ANDROID_NDK=$PWD/android-ndk-r27c" >> "$GITHUB_ENV"
-      - uses: actions/cache/restore@v4
-        id: compiler
-        with:
-          path: toolchain/llvm-*-android-armv7.tar.zst*
-          key: armv7-r27c-${{ hashFiles('kit/build-llvm.sh', 'kit/llvm/*.patch') }}
-      - name: Build the on-device ARMv7 compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        run: JOBS="$(nproc)" bash kit/build-llvm.sh toolchain android32
-      - uses: actions/cache/save@v4
-        if: steps.compiler.outputs.cache-hit != 'true'
-        with:
-          path: toolchain/llvm-*-android-armv7.tar.zst*
-          key: ${{ steps.compiler.outputs.cache-primary-key }}
+      - name: Download and verify the ARMv7 compiler release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: llvm-armv7-r27c-${{ hashFiles('kit/build-llvm.sh', 'kit/llvm/*.patch') }}
+        run: |
+          file=llvm-18.1.8-android-armv7.tar.zst
+          gh release download "$TAG" --dir toolchain -p "$file" -p "$file.sha256"
+          cd toolchain
+          digest=$(<"$file.sha256")
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
       - run: rustup target add armv7-linux-androideabi
       - name: build pocket-native-android for armv7-linux-androideabi
         run: |
