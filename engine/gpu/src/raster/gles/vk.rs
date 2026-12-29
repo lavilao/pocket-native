@@ -350,6 +350,9 @@ pub(super) struct VkExec {
     /// when a pipeline was last made, before which the cache is not read
     cache_new: std::time::Instant,
     cache_dirty: bool,
+    /// Stable source/state identities created in this process, including ones
+    /// whose program was later evicted. This is not a driver cache-hit count.
+    made_pipelines: rustc_hash::FxHashSet<u64>,
     pub(super) defer_replay: bool,
     vertices: VkRing,
     uniforms: VkRing,
@@ -803,6 +806,34 @@ fn save_spirv(path: &std::path::Path, words: &[u32]) {
     }
 }
 
+/// The on-disk recipe, unchanged by diagnostic logging. Never use Vulkan
+/// handles here: modules and render passes have new handles on every launch.
+fn pipeline_line(baked: Baked, color: Option<vk::Format>, depth: Option<vk::Format>, key: [u8; 16], name: u64) -> String {
+    let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
+    let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
+    let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let stencil = baked.stencil.map_or("-".to_owned(), |s| format!("{:02x}{:02x}{:02x}{:02x}", s.fail as u8, s.pass as u8, s.depth_fail as u8, s.compare as u8));
+    let strides: String = baked.strides.iter().map(|stride| format!("{stride:08x}")).collect();
+    format!(
+        "{blend} {mask:x} {depth_only} {cull:x} {depth_test} {depth_write} {compare:x} {stencil} {color} {depth} {key} {strides}\t{name:016x}",
+        mask = baked.color_mask,
+        depth_only = baked.depth_only as u8,
+        cull = baked.cull,
+        depth_test = baked.depth_test as u8,
+        depth_write = baked.depth_write as u8,
+        compare = baked.depth_compare,
+        color = format(color),
+        depth = format(depth),
+    )
+}
+
+/// Source/state identity independent of the manifest's program name. Two
+/// manifest entries can produce exactly the same pair of shaders.
+fn pipeline_identity(line: &str, stages: [u64; 2]) -> u64 {
+    let state = line.split('\t').next().unwrap_or_default();
+    fnv(&[state, &format!("{:016x}/{:016x}", stages[0], stages[1])])
+}
+
 fn keep_pipeline(path: &std::path::Path, line: &str) {
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
         use std::io::{BufRead, Write};
@@ -1045,6 +1076,7 @@ impl VkExec {
             cache_path,
             cache_new: std::time::Instant::now(),
             cache_dirty: false,
+            made_pipelines: Default::default(),
             defer_replay,
             vertices,
             uniforms,
@@ -2085,30 +2117,28 @@ impl VkExec {
             }
         };
         let took = started.elapsed();
-        if took >= std::time::Duration::from_millis(100) {
-            log::info!("a slow pipeline: {} ms", took.as_millis());
-        }
         program.pipelines.insert((baked, pass, key), pipeline);
-        if let (Some(name), Some(&(color, depth))) = (&program.name, self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats)) {
-            let format = |format: Option<vk::Format>| format.map_or("-".to_owned(), |format| format.as_raw().to_string());
-            let blend = baked.blend.map_or("-".to_owned(), |blend| format!("{blend:x}"));
-            let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-            let stencil = baked.stencil.map_or("-".to_owned(), |s| format!("{:02x}{:02x}{:02x}{:02x}", s.fail as u8, s.pass as u8, s.depth_fail as u8, s.compare as u8));
-            let strides: String = baked.strides.iter().map(|stride| format!("{stride:08x}")).collect();
-            let line = format!(
-                "{blend} {mask:x} {depth_only} {cull:x} {depth_test} {depth_write} {compare:x} {stencil} {color} {depth} {key} {strides}\t{name:016x}",
-                mask = baked.color_mask,
-                depth_only = baked.depth_only as u8,
-                cull = baked.cull,
-                depth_test = baked.depth_test as u8,
-                depth_write = baked.depth_write as u8,
-                compare = baked.depth_compare,
-                color = format(color),
-                depth = format(depth),
-            );
-            if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(fnv_bytes(line.as_bytes()))) {
-                keep_pipeline(path, &line);
+        if let Some(&(color, depth)) = self.passes.iter().find(|(_, &made)| made == pass).map(|(formats, _)| formats) {
+            let line = pipeline_line(baked, color, depth, key, program.name.unwrap_or(0));
+            let recipe = fnv_bytes(line.as_bytes());
+            let identity = pipeline_identity(&line, program.stages);
+            let repeat = !self.made_pipelines.insert(identity);
+            let recorded = program.name.is_some() && self.kept.contains(&recipe);
+            if took >= std::time::Duration::from_millis(100) {
+                // "recorded" only says the recipe was listed, NOT that the
+                // opaque driver cache supplied a compiled binary for it.
+                log::info!(
+                    "a slow pipeline: {} ms, id={identity:016x} recipe={recipe:016x} recorded={recorded} repeat={repeat} vertex={:016x} fragment={:016x}",
+                    took.as_millis(), program.stages[0], program.stages[1],
+                );
             }
+            if program.name.is_some() {
+                if let Some(path) = self.kept_at.as_deref().filter(|_| self.kept.insert(recipe)) {
+                    keep_pipeline(path, &line);
+                }
+            }
+        } else if took >= std::time::Duration::from_millis(100) {
+            log::info!("a slow pipeline: {} ms, untracked render pass", took.as_millis());
         }
         self.cache_dirty = true;
         self.cache_new = std::time::Instant::now();
@@ -2275,8 +2305,9 @@ impl VkExec {
     /// pipelines with them come quick. says how many were made.
     pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
         // On Rogue, dummy pipelines compile synchronously into throwaway
-        // caches. Keep the translated SPIR-V, not a fake draw state.
-        if self.device.driver.contains("(driver id 7)") && std::env::var_os("ZAKURO_VK_EAGER").is_none() {
+        // caches. Eager mode must replay the real recipes, not enable this
+        // extra work with a fake draw state whose cache is then discarded.
+        if self.device.driver.contains("(driver id 7)") {
             programs.iter().for_each(|&program| self.delete_program(program));
             return Ok(0);
         }
@@ -2989,6 +3020,23 @@ mod tests {
         assert!(pipeline_state(state, [0x34; 16], 1) == original);
         state.strides[0] = 8;
         assert!(pipeline_state(state, [0x34; 16], 1) != original);
+    }
+
+    #[test]
+    fn pipeline_diagnostics_preserve_recipes_and_ignore_manifest_aliases() {
+        let state = Baked {
+            blend: Some(0x12345678), color_mask: 15, depth_test: true, depth_write: true,
+            depth_compare: 3, stencil: Some(StencilState { fail: 0, pass: 2, depth_fail: 0, compare: 7 }),
+            ..Baked::default()
+        };
+        let line = pipeline_line(state, Some(vk::Format::R8G8B8A8_UNORM), Some(vk::Format::D24_UNORM_S8_UINT), [0x34; 16], 10);
+        assert_eq!(line, format!("12345678 f 0 0 1 1 3 00020007 37 129 {} {}\t000000000000000a", "34".repeat(16), "00000000".repeat(16)));
+        let alias = pipeline_line(state, Some(vk::Format::R8G8B8A8_UNORM), Some(vk::Format::D24_UNORM_S8_UINT), [0x34; 16], 11);
+        assert_ne!(fnv_bytes(line.as_bytes()), fnv_bytes(alias.as_bytes()));
+        assert_eq!(pipeline_identity(&line, [1, 2]), pipeline_identity(&alias, [1, 2]));
+        assert_ne!(pipeline_identity(&line, [1, 2]), pipeline_identity(&line, [1, 3]));
+        let changed = pipeline_line(Baked { color_mask: 7, ..state }, Some(vk::Format::R8G8B8A8_UNORM), Some(vk::Format::D24_UNORM_S8_UINT), [0x34; 16], 10);
+        assert_ne!(pipeline_identity(&line, [1, 2]), pipeline_identity(&changed, [1, 2]));
     }
 
     #[test]

@@ -52,7 +52,51 @@ Four distinct issues prevented Vulkan from working on PowerVR Rogue GE8320:
    - Cause: on PowerVR Rogue GE8320, the compute-shader path (`imageLoad`/`imageStore` on `rgba8` storage images in `VkExec::dispatch`) breaks display transfers and copies, whereas the graphics render-pass path (`VkExec::draw_copy`, already used for Mali `driver id 9` and `driver id 20`) samples via `texelFetch` and writes through a color attachment render pass, which works natively on PowerVR's tile-based architecture.
    - Fix: enable `Device.paints` automatically for PowerVR (`driver.contains("(driver id 7)")`) alongside Mali (`driver id 20` and `driver id 9`) in `engine/gpu/src/raster/vulkan.rs`.
 
-## Verification
+## Current status: scene-transition stalls remain (2026-12-29)
+
+The measurements below use the APK from commit `e060cc2`, Actions run
+`52442938361`, installed over the existing test app without clearing data.
+They supersede the old 192-pipeline/4-second result as evidence for this build.
+
+- First launch with the new per-title cache: shader preparation took 5.9 s;
+  406 saved pipeline recipes were deferred. By the time the user had entered
+  the school, 113 slow pipeline creations totalled 128.199 s (maximum 1.454 s).
+  The driver cache had saved 35,430 KiB. Speed fell to 7–14% in some samples,
+  then returned to 100% after compilation. No allocation failure was logged.
+- Second launch: the driver accepted the 35,430 KiB cache. At the time the
+  log was archived, 45 slow creations had already totalled 47.151 s, with a
+  maximum of 1.400 s. This is a partial recording, not a complete repeat of
+  the first route. Loading a cache did not remove the stalls.
+- Both sessions explicitly logged `drawing through Vulkan` and automatic
+  inline alpha activation. The generic OpenGL ES loader line describes the
+  presentation layer, not proof of a renderer fallback.
+
+On-demand replay has moved work out of startup and into first draws; it is not
+an established stutter fix. The old logs contain durations but no per-pipeline
+identity, so they cannot establish which exact source/state combinations
+recompiled across these sessions.
+
+The next diagnostic build logs a stable source/state `id`, manifest `recipe`,
+vertex/fragment source hashes, whether the recipe was already `recorded`, and
+whether an equivalent pipeline was created earlier in the process (`repeat`).
+These are application observations, **not driver-cache hit feedback**. The
+on-disk recipe format, cache filename, shader generation and inline alpha
+workaround are unchanged. PowerVR's eager comparison mode now also skips dummy
+pipelines built into disposable caches; it replays only the real saved recipes.
+
+Compare archived logs with:
+
+```sh
+python3 scripts/android/pipeline-report.py first/log.txt second/log.txt
+python3 scripts/android/test_pipeline_report.py
+```
+
+Keep the same title, driver switches and route for comparisons. Archive
+`log.txt`, `pipelines.txt` and `shaders.txt` before restarting. Do not clear
+shader caches or use `device.sh fresh`. A successful install or a 100% menu
+speed sample does not validate scene transitions or on-device game compilation.
+
+## Historical verification (`f680fde`)
 
 - Tested on Redmi 9A with CI 32-bit build of `f680fde` (`pocket-native-32bit.apk`) without any `env.txt` overrides.
 - Pre-game pipeline warmup with warm `.vk-cache` (34 MiB): 192 pipelines in 4.0 s.
