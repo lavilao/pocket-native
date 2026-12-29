@@ -713,7 +713,129 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     out
 }
 
+fn powervr_fragment_probe() -> &'static str {
+    static PROBE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        let probe = std::env::var("ZAKURO_FS_DEBUG").unwrap_or_default().trim().to_owned();
+        match probe.as_str() {
+            "" | "trivial" | "sample" | "sample-bias" | "nolight" => {}
+            other => log::warn!("shaders: PowerVR fragment probe ZAKURO_FS_DEBUG={other}"),
+        }
+        probe
+    })
+}
+
+/// takes the probe's part out of the generated source.
+fn powervr_fragment_probe_source(out: &mut String, mode: &str, constants: &[u32; FRAGMENT_CONSTANTS]) {
+    match mode {
+        "one-sampler" => {
+            // unit 1 and 2's color and alpha calls gone, unit 0's alpha kept
+            for unit in 1..3 {
+                for sampler in ["texture", "alpha"] {
+                    *out = out.replace(&format!("texture({sampler}{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
+                }
+            }
+        }
+        "one-fetch" => {
+            // one live sampler fetch in the whole stage: unit 0's color
+            for unit in 1..3 {
+                *out = out.replace(&format!("texture(texture{unit}, st{unit}, bias{unit})"), "vec4(1.0)");
+            }
+            *out = out.replace("texture(alpha0, st0, bias0)", "vec4(0.0)");
+            for unit in 1..3 {
+                *out = out.replace(&format!("texture(alpha{unit}, st{unit}, bias{unit})"), "vec4(0.0)");
+            }
+        }
+        "no-alpha" => {
+            // the color fetches alone, the alpha samplers read as their color's
+            for unit in 0..3 {
+                *out = out.replace(&format!("vec4(t{unit}.rgb, texture(alpha{unit}, st{unit}, bias{unit}).r)"), &format!("t{unit}"));
+            }
+        }
+        "no-discard" => {
+            *out = out.replace(
+                "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n",
+                "",
+            );
+        }
+        "if-compare" => {
+            *out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
+        }
+        "discard-inline" | "discard-late" if constants[29] == 0 => {
+            // the test without compare()'s call and switch: the function is
+            // a specialization constant, so the one comparison is written
+            // out. late moves it past the fog, where nothing but the test's
+            // place changes
+            const BLOCK: &str = "    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n";
+            let test = constants[27];
+            let function = (test >> 4) & 7;
+            let inline = if test & 1 == 0 || function == 1 {
+                String::new()
+            } else if function == 0 {
+                "    discard;\n".to_owned()
+            } else {
+                let op = match function {
+                    2 => "==",
+                    3 => "!=",
+                    4 => "<",
+                    5 => "<=",
+                    6 => ">",
+                    _ => ">=",
+                };
+                format!("    if (!(color.a {op} reference.x)) {{\n        discard;\n    }}\n")
+            };
+            *out = out.replace(BLOCK, "");
+            if mode == "discard-late" {
+                *out = out.replace("    out_color = written;", &format!("{inline}    out_color = written;"));
+            } else {
+                *out = out.replace("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;", &format!("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n{inline}"));
+            }
+        }
+        "no-combiners" => {
+            *out = out
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("combine_stage("))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push('\n');
+            *out = out.replace("    vec4 previous = primary;", "    vec4 previous = textures[0];");
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn inline_alpha_keeps_the_comparison_and_dynamic_test() {
+    let mut constants = [0u32; FRAGMENT_CONSTANTS];
+    constants[27] = 0x61;
+    let original = include_str!("../../../shaders/raster.frag");
+    let mut shader = original.to_owned();
+    powervr_fragment_probe_source(&mut shader, "discard-inline", &constants);
+    assert!(shader.contains("if (!(color.a > reference.x))"));
+    assert!(!shader.contains("!compare((alpha_test"));
+    constants[29] = 1;
+    let mut shader = original.to_owned();
+    powervr_fragment_probe_source(&mut shader, "discard-inline", &constants);
+    assert_eq!(shader, original);
+}
+
+fn powervr_texture_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let mode = std::env::var("ZAKURO_PVR_TEXTURE").unwrap_or_default().trim().to_owned();
+        match mode.as_str() {
+            "" => {}
+            "no-bias" => log::warn!("shaders: PowerVR texture fetches without the LOD bias (ZAKURO_PVR_TEXTURE=no-bias)"),
+            "literal-bias" => log::warn!("shaders: PowerVR texture fetches with a constant LOD bias (ZAKURO_PVR_TEXTURE=literal-bias)"),
+            "lod-zero" => log::warn!("shaders: PowerVR texture fetches through textureLod at 0 (ZAKURO_PVR_TEXTURE=lod-zero)"),
+            other => log::warn!("shaders: ZAKURO_PVR_TEXTURE={other} is not no-bias, literal-bias or lod-zero, keeping the bias"),
+        }
+        mode
+    })
+}
+
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
+    let probe = powervr_fragment_probe();
     let (dynamic, config) = (constants[29] != 0, constants[25]);
     let shadow_write = !dynamic && constants[27] & SHADOW_WRITE != 0;
     let mut out = String::from("#version 310 es\n");
@@ -765,7 +887,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         } else if line.contains("noperspective in float in_depth") {
             out += "layout(location = 3) in float in_depth_w;\nlayout(location = 6) in float in_w;\n#define in_depth (in_depth_w / in_w)\n";
         } else if line.trim_start().starts_with("combine_stage(") && constants[29] == 0 {
-            if line.trim_start().starts_with("combine_stage(0u") {
+            if probe != "no-combiners" && line.trim_start().starts_with("combine_stage(0u") {
                 out += &combiner_source(constants);
             }
         } else {
@@ -806,33 +928,35 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if ADRENO.load(std::sync::atomic::Ordering::Relaxed) {
         out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
     }
-    // a game whose alpha test's `discard` the PowerVR GE8320's UniFlex dies
-    // on: the test written inline, which compiles where the call and its
-    // switch kill the driver
-    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) && super::programs::game_with_the_discard_fault() {
+    // Keep generic shaders' runtime test. Only specialized shaders know
+    // which alpha comparison can be inlined at source generation time.
+    if !probe.is_empty() {
+        powervr_fragment_probe_source(&mut out, probe, constants);
+    } else if !dynamic && super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) && super::programs::game_with_the_discard_fault() {
         static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        NOTED.get_or_init(|| log::warn!("shaders: this game on the PowerVR GE8320: the alpha test's discard written inline, which its UniFlex compiles"));
-        let test = constants[27];
-        let function = (test >> 4) & 7;
-        let inline = if test & 1 == 0 || function == 1 {
-            String::new()
-        } else if function == 0 {
-            "    discard;\n".to_owned()
-        } else {
-            let op = match function {
-                2 => "==",
-                3 => "!=",
-                4 => "<",
-                5 => "<=",
-                6 => ">",
-                _ => ">=",
-            };
-            format!("    if (!(color.a {op} reference.x)) {{\n        discard;\n    }}\n")
-        };
-        out = out.replace(
-            "    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n#if WITH_ALPHA_TEST\n    if ((alpha_test & 1u) != 0u && !compare((alpha_test >> 4) & 7u, color.a, reference.x)) {\n        discard;\n    }\n#endif\n",
-            &format!("    uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;\n{inline}"),
-        );
+        NOTED.get_or_init(|| log::warn!("shaders: GE8320 inline alpha test enabled for this title"));
+        powervr_fragment_probe_source(&mut out, "discard-inline", constants);
+    }
+    // ZAKURO_PVR_TEXTURE, for the PowerVR GE8320 whose UniFlex crashes on a
+    // fragment program that samples a texture: no-bias drops the draw's LOD
+    // bias and calls the two-argument texture(), literal-bias keeps the
+    // three-argument form with a constant, lod-zero uses textureLod at 0.
+    // anything else keeps the generated program as it was, the comparison
+    if super::programs::RENDERER.get().is_some_and(|renderer| super::programs::affected_powervr(renderer)) {
+        let mode = powervr_texture_mode();
+        if matches!(mode, "no-bias" | "literal-bias" | "lod-zero") {
+            for unit in 0..3 {
+                for sampler in ["texture", "alpha"] {
+                    let from = format!("texture({sampler}{unit}, st{unit}, bias{unit})");
+                    let to = match mode {
+                        "no-bias" => format!("texture({sampler}{unit}, st{unit})"),
+                        "literal-bias" => format!("texture({sampler}{unit}, st{unit}, 0.25)"),
+                        _ => format!("textureLod({sampler}{unit}, st{unit}, 0.0)"),
+                    };
+                    out = out.replace(&from, &to);
+                }
+            }
+        }
     }
     // ZAKURO_UNROLLED_STAND_INS: the generic program with the six stages
     // written out as before the loop, for telling whether the loop is what

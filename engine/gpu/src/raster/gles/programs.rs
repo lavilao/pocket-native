@@ -338,7 +338,12 @@ pub(super) fn affected_powervr(renderer: &str) -> bool {
 /// the game's folder name, the title id it runs under, from ZAKURO_DATA,
 /// which is the game's own data directory.
 fn game_id() -> Option<std::ffi::OsString> {
-    std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from).and_then(|data| data.parent()?.file_name().map(|id| id.to_owned()))
+    std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from).and_then(|data| title_folder(&data).map(std::ffi::OsStr::to_owned))
+}
+
+// 0.7 moved <title>/data to saves/<title>. Keep both layouts working.
+fn title_folder(data: &std::path::Path) -> Option<&std::ffi::OsStr> {
+    if data.ends_with("data") { data.parent()?.file_name() } else { data.file_name() }
 }
 
 /// whether this run is a game whose alpha test's `discard` the GE8320's
@@ -1198,6 +1203,12 @@ impl Compiler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn powervr_title_rules_follow_the_save_layout() {
+        for folder in ["saves/00040000001B5000", "games/00040000001B5000/data"] {
+            assert_eq!(super::title_folder(std::path::Path::new(folder)), Some(std::ffi::OsStr::new("00040000001B5000")));
+        }
+    }
     use super::*;
 
     /// the saved programs used longest ago go first, and only over the limit

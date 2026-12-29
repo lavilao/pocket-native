@@ -350,6 +350,7 @@ pub(super) struct VkExec {
     /// when a pipeline was last made, before which the cache is not read
     cache_new: std::time::Instant,
     cache_dirty: bool,
+    pub(super) defer_replay: bool,
     vertices: VkRing,
     uniforms: VkRing,
     shading: VkRing,
@@ -834,16 +835,39 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
 /// behind: a PowerVR cache read while its driver still compiles is not sound
 const CACHE_FORMAT: &str = "vk-cache 2";
 
+// The Redmi 9A failed allocating a pipeline after loading a shared 192 MiB
+// cache. The driver and the serialized copy compete for 32-bit address space.
+const ARM_CACHE_LIMIT: usize = 96 * 1024 * 1024;
+
+fn limited_cache(device: &Device) -> bool {
+    cfg!(target_pointer_width = "32") && device.driver.contains("(driver id 7)")
+}
+
 fn pipeline_cache_path(device: &Device) -> Option<std::path::PathBuf> {
     let uuids = format!("{:x?}{:x?}", device.uuids.0, device.uuids.1);
     let key = fnv(&[&device.name, &device.driver, &uuids, PIPELINES_HEADER, CACHE_FORMAT, env!("CARGO_PKG_VERSION")]);
-    Some(programs::cache_dir()?.join("gles").join(format!("{key:016x}.vk-cache")))
+    let mut dir = programs::cache_dir()?.join("gles");
+    if limited_cache(device) {
+        let title = std::env::var_os("ZAKURO_DATA").map(std::path::PathBuf::from)?;
+        let id = title.file_name()?.to_str()?;
+        dir = dir.join(format!("title-{:016x}", fnv(&[id])));
+    }
+    Some(dir.join(format!("{key:016x}.vk-cache")))
 }
 
 /// the driver's pipeline cache with what an earlier run kept in it; empty
 /// where there is none or the driver turns it down.
-fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> vk::PipelineCache {
-    let data = path.and_then(|path| std::fs::read(path).ok()).filter(|data| data.len() > 16 && data.len() % 4 == 0);
+fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> (vk::PipelineCache, bool) {
+    let data = path.and_then(|path| {
+        if limited_cache(device) && path.metadata().ok()?.len() > ARM_CACHE_LIMIT as u64 {
+            log::warn!("skipping oversized PowerVR pipeline cache");
+            return None;
+        }
+        std::fs::read(path).ok()
+    }).filter(|data| {
+        // The v1 header is 32 bytes. The opaque payload need not be word aligned.
+        data.len() > 32 && data[..4] == 32u32.to_le_bytes() && data[4..8] == 1u32.to_le_bytes()
+    });
     let info = vk::PipelineCacheCreateInfo::default().initial_data(data.as_deref().unwrap_or(&[]));
     let empty = || unsafe { device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) };
     match unsafe { device.device.create_pipeline_cache(&info, None) } {
@@ -851,7 +875,7 @@ fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> vk::P
             if let Some(path) = path.filter(|_| data.is_some()) {
                 log::info!("{} KiB of compiled pipelines loaded from {}", data.as_ref().map_or(0, Vec::len) >> 10, path.display());
             }
-            cache
+            (cache, data.is_some())
         }
         Err(error) => {
             if data.is_some() {
@@ -860,10 +884,11 @@ fn load_pipeline_cache(device: &Device, path: Option<&std::path::Path>) -> vk::P
                     let _ = std::fs::remove_file(path);
                 }
             }
-            empty().unwrap_or_else(|error| {
+            let fallback = empty().unwrap_or_else(|error| {
                 log::warn!("could not make a pipeline cache, {error}");
                 vk::PipelineCache::null()
-            })
+            });
+            (fallback, false)
         }
     }
 }
@@ -949,11 +974,35 @@ fn shaded_input(key: &[u8], strides: &[u32; 16]) -> (Vec<vk::VertexInputBindingD
     (bindings, attributes)
 }
 
+/// Ignore state that Device::pipeline never consumes. Normalize both old
+/// manifest entries and live draws before looking up or saving a pipeline.
+fn pipeline_state(mut baked: Baked, key: [u8; 16], inputs: usize) -> (Baked, [u8; 16]) {
+    if !baked.depth_test {
+        baked.depth_write = false;
+        baked.depth_compare = vk::CompareOp::ALWAYS.as_raw();
+    }
+    baked.color_mask &= 0xf;
+    if baked.depth_only || baked.color_mask == 0 {
+        baked.color_mask = 0;
+        baked.blend = None;
+    } else {
+        baked.blend = baked.blend.map(|config| config & 0xffff_0707);
+    }
+    if key == TRIANGLES {
+        baked.strides.fill(0);
+    } else {
+        baked.strides[inputs..].fill(0);
+        // Keep all format bytes: drivers without scaled formats use them as specialization constants.
+    }
+    (baked, key)
+}
+
 impl VkExec {
     pub(super) fn new() -> Result<VkExec, String> {
         let device = Device::new()?;
         let cache_path = pipeline_cache_path(&device);
-        let cache = load_pipeline_cache(&device, cache_path.as_deref());
+        let (cache, restored) = load_pipeline_cache(&device, cache_path.as_deref());
+        let defer_replay = (restored || limited_cache(&device)) && device.driver.contains("(driver id 7)") && std::env::var_os("ZAKURO_VK_EAGER").is_none();
         let limits = unsafe { device.instance.get_physical_device_properties(device.physical) }.limits;
         let uniform_align = limits.min_uniform_buffer_offset_alignment.max(16) as usize;
         let storage_align = limits.min_storage_buffer_offset_alignment.max(16) as usize;
@@ -996,6 +1045,7 @@ impl VkExec {
             cache_path,
             cache_new: std::time::Instant::now(),
             cache_dirty: false,
+            defer_replay,
             vertices,
             uniforms,
             shading,
@@ -1340,6 +1390,7 @@ impl VkExec {
         let pipeline = match self.device.compute_pipeline(self.cache, self.compute_layout.as_ref().expect("made above"), module) {
             Ok(pipeline) => {
                 self.cache_dirty = true;
+                self.cache_new = std::time::Instant::now();
                 pipeline
             }
             Err(error) => {
@@ -1375,6 +1426,7 @@ impl VkExec {
         let layout = self.compute_layout.as_ref().ok_or("no compute layout")?;
         let pipeline = self.device.paint_pipeline(self.cache, layout, pass, vertex, fragment)?;
         self.cache_dirty = true;
+        self.cache_new = std::time::Instant::now();
         Ok(Paint { fragment, pipeline, constants })
     }
 
@@ -2015,12 +2067,23 @@ impl VkExec {
 
     fn pipeline(&mut self, program: NonZeroU32, baked: Baked, pass: vk::RenderPass, key: [u8; 16]) -> Result<vk::Pipeline, String> {
         let program = self.programs.get_mut(program).ok_or("no such program")?;
+        let (baked, key) = pipeline_state(baked, key, program.inputs);
         if let Some(&pipeline) = program.pipelines.get(&(baked, pass, key)) {
             return Ok(pipeline);
         }
         let (bindings, attributes) = if key == TRIANGLES { vulkan::triangles_input() } else { shaded_input(&key[..program.inputs], &baked.strides) };
         let started = std::time::Instant::now();
-        let pipeline = self.device.pipeline(self.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key))?;
+        let pipeline = match self.device.pipeline(self.cache, &self.layout, pass, program.vertex, program.fragment, baked, (&bindings, &attributes, key)) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                if limited_cache(&self.device) {
+                    // Do not request another large allocation from a failing driver.
+                    self.cache_path = None;
+                    log::warn!("PowerVR pipeline failed; leaving the last disk cache intact");
+                }
+                return Err(error);
+            }
+        };
         let took = started.elapsed();
         if took >= std::time::Duration::from_millis(100) {
             log::info!("a slow pipeline: {} ms", took.as_millis());
@@ -2052,12 +2115,41 @@ impl VkExec {
         Ok(pipeline)
     }
 
+    fn cache_snapshot(&self) -> Result<Vec<u8>, String> {
+        let device = &self.device.device;
+        if !limited_cache(&self.device) {
+            return unsafe { device.get_pipeline_cache_data(self.cache) }.map_err(|error| error.to_string());
+        }
+        let get = device.fp_v1_0().get_pipeline_cache_data;
+        let mut size = 0usize;
+        // SAFETY: GPU idle, cache private to this executor. The first call
+        // queries the byte count; the second has exactly that much capacity.
+        let result = unsafe { get(device.handle(), self.cache, &mut size, std::ptr::null_mut()) };
+        if result != vk::Result::SUCCESS {
+            return Err(result.to_string());
+        }
+        if size > ARM_CACHE_LIMIT {
+            return Err(format!("{} KiB exceeds the 32-bit PowerVR snapshot budget", size >> 10));
+        }
+        let mut bytes = Vec::<u8>::new();
+        bytes.try_reserve_exact(size).map_err(|error| error.to_string())?;
+        if size != 0 {
+            let result = unsafe { get(device.handle(), self.cache, &mut size, bytes.as_mut_ptr().cast()) };
+            if result != vk::Result::SUCCESS || size > bytes.capacity() {
+                return Err(format!("incomplete pipeline cache: {result}"));
+            }
+            // SAFETY: on SUCCESS Vulkan initialized exactly size bytes.
+            unsafe { bytes.set_len(size) };
+        }
+        Ok(bytes)
+    }
+
     /// the driver's compiled pipelines written out, once no pipeline was
     /// made for a few seconds and the GPU is idle. reading a PowerVR cache
     /// while its driver still compiles holds up the caller for many seconds,
     /// and what it hands back then can be bad: only save when it settled
     pub(super) fn save_pipelines(&mut self, force: bool) {
-        if !self.cache_dirty || self.cache == vk::PipelineCache::null() {
+        if !self.cache_dirty || self.cache_path.is_none() || self.cache == vk::PipelineCache::null() {
             return;
         }
         if !force && self.cache_new.elapsed() < std::time::Duration::from_secs(5) {
@@ -2068,9 +2160,15 @@ impl VkExec {
             return;
         }
         let Some(path) = self.cache_path.clone() else { return };
-        let data = match unsafe { self.device.device.get_pipeline_cache_data(self.cache) } {
+        // ash's convenience call allocates a full second copy. On ARMv7
+        // ask the size first, reserve fallibly and never save partial data.
+        let data = match self.cache_snapshot() {
             Ok(data) if !data.is_empty() => data,
-            Ok(_) => return,
+            Ok(_) => {
+                // Don't wait for idle every frame if the driver saves nothing.
+                self.cache_dirty = false;
+                return;
+            }
             Err(error) => {
                 log::warn!("could not read the pipelines to save, {error}");
                 self.cache_path = None;
@@ -2176,6 +2274,12 @@ impl VkExec {
     /// threads, for the driver to keep the programs' shaders: the game's own
     /// pipelines with them come quick. says how many were made.
     pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
+        // On Rogue, dummy pipelines compile synchronously into throwaway
+        // caches. Keep the translated SPIR-V, not a fake draw state.
+        if self.device.driver.contains("(driver id 7)") && std::env::var_os("ZAKURO_VK_EAGER").is_none() {
+            programs.iter().for_each(|&program| self.delete_program(program));
+            return Ok(0);
+        }
         let pass = self.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
         let stages: Vec<_> = programs.iter().filter_map(|program| self.programs.get(program.0)).map(|program| (program.vertex, program.fragment, program.inputs)).collect();
         let (device, layout) = (&self.device, &self.layout);
@@ -2873,6 +2977,18 @@ mod tests {
             let nearest: Vec<u8> = [9, 12, 14, 33, 36, 38].into_iter().flat_map(|i| texel(i, depth)).collect();
             assert_eq!(read(&mut exec, odd, depth), nearest, "{depth}");
         }
+    }
+
+    #[test]
+    fn inactive_state_does_not_multiply_pipelines() {
+        let mut state = Baked { depth_test: false, color_mask: 0, ..Baked::default() };
+        let original = pipeline_state(state, [0x34; 16], 1);
+        state.depth_write = true;
+        state.blend = Some(123);
+        state.strides[1] = 16;
+        assert!(pipeline_state(state, [0x34; 16], 1) == original);
+        state.strides[0] = 8;
+        assert!(pipeline_state(state, [0x34; 16], 1) != original);
     }
 
     #[test]

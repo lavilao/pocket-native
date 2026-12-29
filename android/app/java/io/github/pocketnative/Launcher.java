@@ -835,6 +835,7 @@ public final class Launcher extends Activity {
      * game before is cleared, else the one held in the background comes back.
      */
     private void start(File folder, boolean fresh) {
+        if (fresh) migrateSwitches(folder);
         Intent intent = new Intent(this, Game.class);
         intent.putExtra("game", folder.getAbsolutePath());
         intent.putExtra("root", Folders.root(folder).getAbsolutePath());
@@ -872,7 +873,9 @@ public final class Launcher extends Activity {
         gamePart = part;
         showTab(GAMES);
         LinearLayout page = page();
-        if ("advanced".equals(part)) {
+        if ("switches".equals(part)) {
+            switchesPage(page, game);
+        } else if ("advanced".equals(part)) {
             advancedPage(page, game);
         } else if ("buttons".equals(part)) {
             buttonsPage(page, game);
@@ -913,6 +916,7 @@ public final class Launcher extends Activity {
         page.addView(button("Play", v -> play(game)), across());
 
         page.addView(heading("Settings for this game"));
+        page.addView(row("Driver switches", "Vulkan startup, inline alpha test, fastmem and environment variables", v -> showGame(game, "switches")));
         String locked = locked(game);
         Toml file = locked == null ? readGame(game) : null;
         Toml profile = profile(game);
@@ -1141,6 +1145,149 @@ public final class Launcher extends Activity {
         }
         values.put("frame_skip", "3");
         return values;
+    }
+
+    // The game's environment belongs beside its saves, not in settings.toml.
+    private static final String[] PROBES = {"", "discard-inline", "discard-late", "one-fetch", "no-alpha", "one-sampler", "no-discard", "if-compare", "no-combiners", "sample", "trivial", "nolight", "original"};
+    private static final String[] FETCHES = {"", "no-bias", "literal-bias", "lod-zero"};
+    // Keep the first four in the order used by the pre-0.7 launcher.
+    private static final String[] FLAGS = {"ZAKURO_UNROLLED_STAND_INS", "ZAKURO_COMPILERS", "ZAKURO_NO_SHADER_REUSE", "ZAKURO_NO_FASTMEM", "ZAKURO_VK_EAGER"};
+
+    private static void parseSwitches(String text, java.util.Map<String, String> values) {
+        for (String line : text.split("\n")) {
+            String[] pair = line.trim().split("=", 2);
+            if (pair.length == 2 && !pair[0].startsWith("#") && !pair[0].trim().isEmpty()) {
+                values.put(pair[0].trim(), pair[1].trim());
+            }
+        }
+    }
+
+    private void migrateSwitches(File game) {
+        String id = game.getName();
+        File file = new File(Folders.saves(Folders.root(game), id), "launcher-env.txt");
+        if (file.exists()) return;
+        java.util.Map<String, String> values = new java.util.LinkedHashMap<>();
+        SharedPreferences old = prefs();
+        String probe = old.getString("probe_" + id, ""), fetch = old.getString("fetch_" + id, "");
+        if (!probe.isEmpty()) values.put("ZAKURO_FS_DEBUG", probe);
+        if (!fetch.isEmpty()) values.put("ZAKURO_PVR_TEXTURE", fetch);
+        for (int i = 0; i < 4; i++) {
+            if (old.getBoolean("switch_" + id + "_" + i, false)) values.put(FLAGS[i], "1");
+        }
+        parseSwitches(old.getString("extra_" + id, ""), values);
+        if (!values.isEmpty()) saveSwitches(file, values);
+    }
+
+    private void switchesPage(LinearLayout page, File game) {
+        migrateSwitches(game);
+        page.addView(title("Driver switches", v -> showGame(game, null)));
+        page.addView(help(name(game) + " · Changes apply next launch. Reset affects only this game."));
+        String id = game.getName();
+        File data = Folders.saves(Folders.root(game), id);
+        File file = new File(data, "launcher-env.txt");
+        java.util.Map<String, String> values = new java.util.LinkedHashMap<>();
+        if (file.exists()) {
+            try {
+                parseSwitches(new String(readAll(file), StandardCharsets.UTF_8), values);
+            } catch (IOException error) {
+                page.addView(help("Could not read this game's switches: " + error.getMessage()));
+                return;
+            }
+        }
+        File overrides = new File(data, "env.txt");
+        if (overrides.length() > 0) {
+            page.addView(row("Manual overrides", "Values in env.txt take priority. Tap to edit or remove them.", v -> {
+                try {
+                    java.util.Map<String, String> manual = new java.util.LinkedHashMap<>();
+                    parseSwitches(new String(readAll(overrides), StandardCharsets.UTF_8), manual);
+                    editSwitches(game, overrides, manual);
+                } catch (IOException error) {
+                    Toast.makeText(this, "Could not read overrides: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }));
+        }
+        page.addView(heading("Vulkan"));
+        flag(page, game, file, values, 4, "Prepare all pipelines at launch",
+                "PowerVR normally loads cached pipelines as needed. Turn this on to prepare them before play. Large games may run out of memory on 32-bit phones.");
+        page.addView(heading("Shader diagnostics"));
+        page.addView(help("These tests can change the picture. Automatic keeps known driver fixes, including inline alpha on affected PowerVR games."));
+        page.addView(pick("Fragment stage", "Original bypasses the automatic alpha fix.",
+                new String[] {"Automatic", "Inline alpha test", "Alpha test last", "One texture fetch", "No alpha samplers", "One sampler", "No discard", "Adreno compare", "No combiners", "Sample texture", "Vertex color only", "No lighting", "Original"},
+                indexOf(PROBES, values.getOrDefault("ZAKURO_FS_DEBUG", "")),
+                i -> changeSwitch(game, file, values, "ZAKURO_FS_DEBUG", PROBES[i])));
+        page.addView(pick("PowerVR texture fetch", "For the GE8320 driver.",
+                new String[] {"Automatic", "No LOD bias", "Constant bias", "LOD zero"},
+                indexOf(FETCHES, values.getOrDefault("ZAKURO_PVR_TEXTURE", "")),
+                i -> changeSwitch(game, file, values, "ZAKURO_PVR_TEXTURE", FETCHES[i])));
+        flag(page, game, file, values, 0, "Unroll stand-in shaders", "Write out all six combiner stages.");
+        flag(page, game, file, values, 1, "One shader compiler thread", "Use less memory during shader preparation.");
+        flag(page, game, file, values, 2, "Disable GLES shader reuse", "Compile both stages for each program.");
+        page.addView(heading("CPU and overrides"));
+        flag(page, game, file, values, 3, "Disable fastmem", "Use the interpreter. This is much slower.");
+        page.addView(row("Environment variables", "View or edit all launcher switches as KEY=VALUE", v -> editSwitches(game, file, values)));
+        page.addView(button("Reset driver switches", v -> {
+            if (saveSwitches(file, java.util.Collections.emptyMap())) showGame(game, "switches");
+        }), across());
+    }
+
+    private void flag(LinearLayout page, File game, File file, java.util.Map<String, String> values, int index, String label, String help) {
+        String key = FLAGS[index];
+        boolean on = index == 1 ? "1".equals(values.get(key)) : values.containsKey(key);
+        page.addView(choice(label, help, new String[] {"Off", "On"}, on ? 1 : 0, true,
+                i -> changeSwitch(game, file, values, key, i == 1 ? "1" : "")));
+    }
+
+    private void changeSwitch(File game, File file, java.util.Map<String, String> values, String key, String value) {
+        if (value.isEmpty()) values.remove(key); else values.put(key, value);
+        if (!saveSwitches(file, values)) showGame(game, "switches");
+    }
+
+    private static String switchText(java.util.Map<String, String> values) {
+        StringBuilder text = new StringBuilder();
+        values.forEach((key, value) -> text.append(key).append('=').append(value).append('\n'));
+        return text.toString();
+    }
+
+    private boolean saveSwitches(File file, java.util.Map<String, String> values) {
+        File part = new File(file.getParentFile(), file.getName() + ".part");
+        try {
+            file.getParentFile().mkdirs();
+            try (FileOutputStream out = new FileOutputStream(part)) {
+                out.write(switchText(values).getBytes(StandardCharsets.UTF_8));
+            }
+            if (!part.renameTo(file)) throw new IOException("Could not replace " + file.getName());
+            return true;
+        } catch (IOException error) {
+            part.delete();
+            Toast.makeText(this, "Switches not saved: " + error.getMessage(), Toast.LENGTH_LONG).show();
+            return false;
+        }
+    }
+
+    private void editSwitches(File game, File file, java.util.Map<String, String> values) {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setMinLines(4);
+        input.setGravity(Gravity.TOP);
+        input.setHint("ZAKURO_COMPILERS=2");
+        input.setText(switchText(values));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("env.txt".equals(file.getName()) ? "Manual overrides" : "Environment variables")
+                .setMessage("One KEY=VALUE per line. Remove a line to unset it.").setView(input)
+                .setNegativeButton("Cancel", null).setPositiveButton("Save", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String text = input.getText().toString();
+            for (String line : text.split("\n")) {
+                if (!line.trim().isEmpty() && (!line.trim().matches("[A-Za-z_][A-Za-z0-9_]*=.*") || line.indexOf(0) >= 0)) {
+                    input.setError("Use KEY=VALUE on each line");
+                    return;
+                }
+            }
+            java.util.Map<String, String> edited = new java.util.LinkedHashMap<>();
+            parseSwitches(text, edited);
+            if (saveSwitches(file, edited)) {
+                dialog.dismiss();
+                showGame(game, "switches");
+            }
+        });
     }
 
     private void advancedPage(LinearLayout page, File game) {

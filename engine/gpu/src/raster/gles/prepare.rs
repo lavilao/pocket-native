@@ -105,6 +105,10 @@ impl Gles {
         } else {
             None
         };
+        #[cfg(feature = "vulkan")]
+        let defer = pipelines.is_some() && self.worker.run_keeping(|| vk(|vk| vk.defer_replay));
+        #[cfg(feature = "vulkan")]
+        let mut deferred = 0;
         let mut by_line: HashMap<u64, Vec<&str>> = HashMap::new();
         for pipeline in pipelines.iter().flat_map(|text| text.lines().skip(1)) {
             if let Some(name) = pipeline.split_once('\t').and_then(|(_, name)| u64::from_str_radix(name, 16).ok()) {
@@ -167,6 +171,20 @@ impl Gles {
                 constants = generic_constants(&constants);
                 lighting.clear();
             }
+            // On PowerVR a warm start need not replay every scene ever seen.
+            // Keep the name for new states. module() checks the saved SPIR-V
+            // and retranslates missing or damaged stages on first use.
+            #[cfg(feature = "vulkan")]
+            if defer {
+                let name = fnv(&[line]);
+                if let Some(previous) = by_line.remove(&name) {
+                    deferred += previous.len();
+                    let key = (constants, writes_depth, lighting, vertex);
+                    self.spirv_ready.insert(key.clone());
+                    self.lines.insert(key, name);
+                    continue;
+                }
+            }
             let began = std::time::Instant::now();
             match self.program(&constants, writes_depth, &lighting, vertex, !queue, None) {
                 Ok(_) => count += 1,
@@ -181,6 +199,9 @@ impl Gles {
         }
         #[cfg(feature = "vulkan")]
         if let Some(text) = &pipelines {
+            if deferred > 0 {
+                log::info!("PowerVR: {deferred} saved pipelines deferred to first use");
+            }
             self.worker.run_keeping(|| vk(|vk| vk.kept_before(text.lines().skip(1))));
             if !waiting.is_empty() {
                 PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
@@ -336,8 +357,11 @@ impl Gles {
         PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
         if waiting.is_empty() {
             log::info!("{made} pipelines made before the game in {:.1} s", started.elapsed().as_secs_f64());
-            // the pipelines just made kept on disk, with the GPU idle
-            self.worker.run_keeping(|| vk(|vk| vk.save_pipelines(true)));
+            // Keep ARMv7 cache serialization out of the launch critical path.
+            // The normal idle checkpoint or shutdown saves it instead.
+            if !cfg!(target_pointer_width = "32") {
+                self.worker.run_keeping(|| vk(|vk| vk.save_pipelines(true)));
+            }
             // the compile threads' memory, freed, back to the system
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             // SAFETY: only lets go of free pages, from any thread

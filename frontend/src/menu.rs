@@ -1915,7 +1915,7 @@ pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, 
         None => format!("{done} of {total}"),
     };
     centred(canvas, SMALL, &count, top + 22.0, DIM);
-    centred(canvas, SMALL, "Only on first launch, or when the game needs new ones", top + 44.0, DIM);
+    centred(canvas, SMALL, "Loading cached shaders and preparing graphics pipelines", top + 44.0, DIM);
     centred(canvas, SMALL, "Press B to skip, the rest build while you play", top + 80.0, TEXT);
 }
 
