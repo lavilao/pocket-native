@@ -99,6 +99,10 @@ speed sample does not validate scene transitions or on-device game compilation.
 ## MH4U cutscene blur: GAS compatibility fallback (2026-12-29)
 
 The user reports blur throughout in-game cutscenes with both GLES and Vulkan.
+Related reports: [4u-native #32](https://github.com/khorne-hub/4u-native/issues/32)
+and [Azahar #765](https://github.com/azahar-emu/azahar/issues/765). These reports
+distinguish cutscene blur from colored-bar/driver artifacts; the GAS fix is
+not evidence that the latter are solved.
 The archived MH4U manifest (`0004000000126300`) contains a GAS-mode shader
 (mode 7 in register `0x0E0`). The frontend leaves `slider_3d` at its default
 zero; the logs do not identify a stereoscopic-mode change or a shader error.
@@ -114,8 +118,25 @@ Source-based cache keys change naturally; no cache deletion is required.
 
 CI checks specialized and generic shaders, fog/GAS/off modes and depth-output
 variants, including Vulkan SPIR-V translation with inline alpha applied.
-Visual confirmation of the cooking/monster-introduction scene on both backends
-is still pending. Do not call the blur fixed on the strength of a build alone.
+CI run [`52587961802`](https://github.com/lavilao/pocket-native/actions/runs/52587961802)
+passed, including the GAS shader/SPIR-V test. APK
+`722b025` was installed with `adb install -r` on the Redmi 9A (ARMv7,
+PowerVR GE8320); APK ZIP/ELF checks and the embedded GAS source were verified.
+The runtime log explicitly reports `drawing through Vulkan`. The user then
+confirmed that the visual problem was resolved ("funcionó!!"). Title settings
+remain byte-identical to the pre-install backup; saves/caches were not cleared.
+Logs/settings were archived under `/tmp/pocket-mh4u-gas-722b025/` on the test
+host (temporary evidence, not a permanent download location). The durable
+artifact identifiers are:
+
+- Actions artifact `pocket-native-32bit-apk`, ID `18172639846`, from the run above.
+- APK `pocket-native-32bit.apk`, built from `722b025`.
+- APK SHA-256: `50d5ec9bcd3781975fcc042bd29016c10fe0cfc10783fb5acdfb9d3233ee36ab`.
+
+This is user-confirmed Vulkan validation, not a measured performance gain or
+an independent OpenGL visual test; the latter is still pending. Preserve this
+fix using the [merge checklist and regression procedure](docs/FORK.md#mh4u-cutscene-blur-gas-fallback),
+not by relying on temporary logs or this conversation.
 
 ## Historical verification (`f680fde`)
 

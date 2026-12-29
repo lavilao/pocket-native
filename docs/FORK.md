@@ -60,6 +60,10 @@ git merge --no-ff upstream/master   # first parent: the fork, second: upstream
 4. **Check what upstream changed around the 32-bit code**, not only the
    hunks that conflicted: a renamed helper or a moved method can leave the
    32-bit caller compiling but wrong.
+5. **Keep shared rendering fixes too.** MH4U's GAS fallback (`722b025`)
+   is not ARMv7-only or PowerVR-only. If upstream replaces the shader
+   generator, carry the behavior and regression test into the replacement,
+   unless a tested GAS implementation supersedes it. See [MH4U below](#mh4u-cutscene-blur-gas-fallback).
 
 ## The 32-bit line, file by file
 
@@ -73,6 +77,7 @@ git merge --no-ff upstream/master   # first parent: the fork, second: upstream
 | Android syscalls | `scripts/lint-syscalls.sh`, `frontend/src/readahead.rs` | Android's seccomp filter kills the process on a blocked raw syscall instead of returning an error, so raw syscalls stay behind `cfg(not(target_os = "android"))` (`gettid` is the one allowlisted); the read-ahead thread uses `nice(19)`, never `ioprio_set`. CI runs the lint |
 | Shared ABI widths | `engine/core/src/kernel/svc.rs`, `engine/gpu/src/raster/gles/programs.rs` | values both ABIs share, such as `gettid` and the driver-crash mark, are stored as `i64` so a 32-bit build matches what a 64-bit one wrote |
 | Mali and PowerVR workarounds | `engine/gpu/shaders/raster.frag`, `engine/gpu/src/raster/gles/` | shaders the phone drivers fail or crash on, and naming the program a driver crashed compiling, so the next start leaves it out |
+| MH4U GAS compatibility | `engine/gpu/shaders/raster.frag`, `engine/gpu/src/raster/gles/sources.rs` (`722b025`) | transparent output for unimplemented GAS (mode 7), shared by GLES and Vulkan; preserves normal fog and inline alpha; not full GAS emulation |
 
 ## Fork acceptance checklist — keep across every integration
 
@@ -131,10 +136,78 @@ do not delete an item because upstream moved or replaced its implementation.
   **Automatic** on GLES before retiring a driver fix; Vulkan results do not
   establish what UniFlex compiles. Preserve logcat/file logs, ARM PC/LR and
   thread IDs (`9b6654d`, `7bc3ca1`).
+- [ ] **MH4U cutscene blur** (`722b025`, title `0004000000126300`):
+  preserve the transparent GAS fallback in both backends, including generic
+  shaders and required depth output. Keep normal fog (mode 5), non-GAS
+  rendering and inline alpha intact. Run
+  `gas_fallback_is_transparent_and_keeps_inline_alpha` and visually check an
+  affected cutscene on GLES and Vulkan. Do not retire the fix on a green
+  build alone. [Behavior and validation status](#mh4u-cutscene-blur-gas-fallback).
 - [ ] **Saves and Mii resources** (`1681a63`, `de8826c`, `672cd92`): check
   save-only export to Downloads separately from full game export (dedicated
   action still needs verification), and Mii Maker `CFL_Res.dat` discovery
   from app files and Download. Check shared font relocation and glyphs.
+
+### MH4U cutscene blur: GAS fallback
+
+**Preserve behavior from `722b025`, not necessarily its file layout.** MH4U
+looked correct during gameplay but blurred the whole scene in some in-game
+presentations/cutscenes, with both OpenGL ES and Vulkan. This was separate
+from Pokémon's pipeline-compilation stalls and the PowerVR inline-alpha
+compiler workaround. No evidence showed the stereoscopic slider activating:
+the frontend leaves `slider_3d` at zero. Do not disable inline alpha or change
+resolution/precision settings to replace this fix.
+
+MH4U's saved shader manifest contained a GAS draw: mode 7 in the low three
+bits of register `0x0E0`. The shared fragment shader handled ordinary fog
+(mode 5) but let GAS run through the ordinary combiners. The compatibility
+fallback follows the behavior described in
+[Azahar #1525](https://github.com/azahar-emu/azahar/pull/1525) and
+[#2165](https://github.com/azahar-emu/azahar/pull/2165): **write transparent
+black, not `discard`**, and return before texture/combiners/alpha processing.
+If the shader writes `gl_FragDepth`, assign `fragment_depth()` on this path too.
+The existing alpha test remains unchanged for non-GAS fragments.
+
+- `fragment_source()` enables `WITH_GAS` for specialized mode 7 and for all
+  generic shaders. Generic shaders read `misc.x` at runtime; specialized
+  shaders use `UPDATE` (`constants[24]`). Do not test only the latter.
+- The source is shared by GLES and Vulkan/SPIR-V. This is not a device
+  blacklist or a title-specific graphics setting; do not restrict it to
+  ARMv7 or GE8320 during a refactor.
+- GAS itself remains unimplemented. Smoke/steam or related effects can be
+  missing. A full upstream implementation may replace this fallback after
+  visual regression checks, not merely because it compiles.
+- Source-derived cache keys select the changed shaders automatically. Keep
+  saves, manifests and driver caches; **do not use `device.sh fresh`**.
+
+Run the regression checks after a merge:
+
+```sh
+cargo test --locked -p zakuro-gpu --features gles,vulkan --lib -- \
+  gas_fallback_is_transparent_and_keeps_inline_alpha \
+  inline_alpha_keeps_the_comparison_and_dynamic_test
+```
+
+The GAS test covers modes 0/5/7, specialized/generic shaders and depth output
+on/off (12 variants), applies the inline-alpha transformation and translates
+to Vulkan SPIR-V. `ci-32bit.yml` runs it on the host before building the APK.
+It checks generation/translation, not the visual result on a physical GPU.
+
+**Validated on 2026-12-29:**
+[ARMv7 CI run 52587961802](https://github.com/lavilao/pocket-native/actions/runs/52587961802)
+passed. The `722b025` APK was installed with `adb install -r` on Redmi 9A,
+Android 11, ARMv7, PowerVR GE8320. Runtime logs confirm Vulkan; the user
+confirmed the visual fix ("funcionó!!"). Title settings were byte-identical
+to the pre-install backup. **OpenGL visual validation remains pending**;
+shared code and successful SPIR-V tests are not a substitute for that check.
+No performance improvement was measured or claimed.
+
+For the next device check, back up the current logs/settings, verify Pocket
+Native is foreground before each ADB input, and replay the same affected
+cutscene with each backend. Record APK commit, backend, driver, settings and
+visual outcome separately. Do not overwrite saves to manufacture a test case.
+See [the device worklog](../WORKLOG-vulkan-powervr.md#mh4u-cutscene-blur-gas-compatibility-fallback-2026-12-29)
+for artifact identification and the original report links.
 
 ### ARMv7 compiler release
 
