@@ -25,8 +25,10 @@ jobs:
           cargo test --locked -p zakuro-gpu --features gles,vulkan --lib -- inactive_state_does_not_multiply_pipelines powervr_title_rules_follow_the_save_layout inline_alpha_keeps_the_comparison_and_dynamic_test
       - name: Use NDK r27c for LLVM 18 and ARMv7
         run: |
-          sdkmanager "ndk;27.2.12479018"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          curl -fSL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o ndk.zip
+          echo "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc  ndk.zip" | sha256sum -c -
+          unzip -q ndk.zip && rm ndk.zip
+          echo "ANDROID_NDK=$PWD/android-ndk-r27c" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v4
         id: compiler
         with:
@@ -34,7 +36,7 @@ jobs:
           key: armv7-r27c-${{ hashFiles('kit/build-llvm.sh', 'kit/llvm/*.patch') }}
       - name: Build the on-device ARMv7 compiler
         if: steps.compiler.outputs.cache-hit != 'true'
-        run: bash kit/build-llvm.sh toolchain android32
+        run: JOBS="$(nproc)" bash kit/build-llvm.sh toolchain android32
       - uses: actions/cache/save@v4
         if: steps.compiler.outputs.cache-hit != 'true'
         with:
